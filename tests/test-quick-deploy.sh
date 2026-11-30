@@ -684,6 +684,29 @@ for SIG in TERM KILL; do
   [ -n "${TEST_NOLOCK:-}" ] || expect "Full ohne app-container: nach $SIG ist die Sperre frei (Hilfsprozess endet mit dem Skript)" "0" "$RC"
 done
 
+# e) gleicher Pfad in zwei Schreibweisen (Hauptpfad mit Schrägstrich, Extra-Pfad ohne): genau eine Sperre, kein Warten
+for MAINP in "app/" "app//" "app/."; do
+  conc_setup; genfull_na "$SERVER/$MAINP" "$SERVER/app" "" "$WORK/na-full.sh"
+  shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
+  conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+  expect "Hauptpfad '$MAINP' plus gleicher Extra-Pfad: Exit 0 (keine Selbstblockade)" "0" "$RC"
+  expect "Hauptpfad '$MAINP' plus gleicher Extra-Pfad: keine Sperrmeldung" "0" "$(grep -c 'Deploy-Sperre' "$WORK/na-full.out")"
+done
+# f) leerer deploy-path: ausdrücklich abgelehnt, nichts ausgerollt
+conc_setup; genfull_na "" "" "" "$WORK/na-full.sh"
+conc_env GHCR_TOKEN=x bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+[ "$RC" -ne 0 ] && grep -q '::error::deploy-path ist leer' "$WORK/na-full.out" && ok "leerer deploy-path -> laute Ablehnung, Exit $RC" || fail "leerer deploy-path nicht abgelehnt (Exit $RC)"
+expect "leerer deploy-path: nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
+# g) Sperrdatei nicht anlegbar (Rechte): eigene Meldung statt "anderer Deploy läuft noch" (als root nicht prüfbar)
+if [ "$(id -u)" != 0 ]; then
+  conc_setup; mkdir -p "$SERVER/ro"; chmod 555 "$SERVER/ro"; genfull_na "$SERVER/ro" "" "" "$WORK/na-full.sh"
+  shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
+  conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+  [ "$RC" -ne 0 ] && grep -q 'kann nicht angelegt werden' "$WORK/na-full.out" && ! grep -q 'anderer Deploy' "$WORK/na-full.out" && ok "Sperrdatei nicht anlegbar -> Meldung nennt die Rechte, nicht einen anderen Deploy" || fail "Sperrdatei nicht anlegbar: falsche Meldung (Exit $RC)"
+  expect "Sperrdatei nicht anlegbar: nichts ausgerollt" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
+  chmod 755 "$SERVER/ro"
+fi
+
 echo "== Build-Label"
 BUILD_LABEL=$(ruby -ryaml -e 'wf=YAML.load_file(ARGV[0]); s=wf["jobs"]["full-deploy"]["steps"].find{|x| x["name"]=="Build and push Docker image"}; puts s["with"]["labels"]' "$WF")
 expect "Build setzt das Revision-Label" "org.opencontainers.image.revision=\${{ github.sha }}" "$(printf '%s' "$BUILD_LABEL" | head -n 1)"

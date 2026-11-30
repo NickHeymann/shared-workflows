@@ -1051,6 +1051,17 @@ jobs:
             # wartet mit Frist und scheitert danach laut.
             acquire_deploy_lock() { # pfad frist-in-sekunden
               local lp="$1" wait_s="$2" ok_dir ok holder ticks=0 max_ticks
+              # Kann die Sperrdatei nicht angelegt oder gelesen werden (Rechte), das laut sagen und
+              # nicht als "anderer Deploy läuft noch" melden. Nur anlegen, wenn sie fehlt.
+              if [ -e "$lp/.deploy.lock" ]; then
+                if [ ! -r "$lp/.deploy.lock" ]; then
+                  echo "::error::Deploy-Sperre $lp/.deploy.lock ist nicht lesbar (Rechte). Nichts ausgerollt."
+                  return 1
+                fi
+              elif ! : > "$lp/.deploy.lock"; then
+                echo "::error::Deploy-Sperre $lp/.deploy.lock kann nicht angelegt werden (Rechte oder Pfad fehlt). Nichts ausgerollt."
+                return 1
+              fi
               # Rückmeldung des Hilfsprozesses in einem privaten Verzeichnis (0700), das
               # bestehen bleibt, bis die Sperre erhalten ist: kein vorgetäuschtes "gesperrt".
               ok_dir=$(mktemp -d) || { echo "::error::mktemp fehlgeschlagen, Deploy-Sperre nicht möglich. Nichts ausgerollt."; return 1; }
@@ -1135,6 +1146,12 @@ jobs:
               fi
             }
 
+            # Ein leerer deploy-path würde mit cd im Arbeitsverzeichnis bleiben und die Sperrliste
+            # leer lassen: ausdrücklich ablehnen, bevor etwas geschieht.
+            if [ -z "${IN_DEPLOY_PATH//[[:space:]]/}" ]; then
+              echo "::error::deploy-path ist leer. Nichts ausgerollt."
+              exit 1
+            fi
             cd "${IN_DEPLOY_PATH:-}"
 
             # Sperre für den Hauptpfad UND alle Extra-Pfade, damit auch dort kein Quick- oder
@@ -1145,7 +1162,13 @@ jobs:
             # Haupt- und Extra-Pfaden). Der Deploy-Pfad ist immer dabei: ein zweites Sperren
             # derselben Datei in diesem Skript würde sich selbst blockieren (flock je geöffneter
             # Datei), darum nimmt der server-config-files-Zweig unten keine eigene Sperre mehr.
-            LOCK_PATHS=$(printf '%s\n%s\n' "${IN_DEPLOY_PATH:-}" "${IN_EXTRA_DEPLOY_PATHS:-}" | xargs -n1 | LC_ALL=C sort -u)
+            # Vor sort -u wird jeder Pfad kanonisiert (cd und pwd -P, ohne Schrägstrich am Ende, ohne
+            # Doppelstriche, Symlinks aufgelöst): "/opt/x/" und "/opt/x" wären sonst zwei Sperren auf
+            # dieselbe Datei, und der Lauf blockiert sich selbst. Existiert ein Pfad nicht, bleibt er
+            # unverändert; die Sperre scheitert dann laut.
+            LOCK_PATHS=$(printf '%s\n%s\n' "${IN_DEPLOY_PATH:-}" "${IN_EXTRA_DEPLOY_PATHS:-}" | xargs -n1 | while IFS= read -r raw_path; do
+              if canon_path=$(cd "$raw_path" 2>/dev/null && pwd -P); then printf '%s\n' "$canon_path"; else printf '%s\n' "$raw_path"; fi
+            done | LC_ALL=C sort -u)
             for lock_path in $LOCK_PATHS; do
               if ! acquire_deploy_lock "$lock_path" 300; then
                 exit 1

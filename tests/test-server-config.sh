@@ -170,7 +170,7 @@ for AC in app ""; do
   setup
   APP_CONTAINER="$AC" run_full FAKE_NGINX_HASH="$HN" FAKE_LABEL=1111111111111111111111111111111111111111; RC=$?
   expect "app-container='$AC': Exit 0" "0" "$RC"
-  expect "app-container='$AC': Sperre auf dem Deploy-Pfad genau einmal" "1" "$(grep -c "^flock $SRV/.deploy.lock$" "$WORK/fake.log")"
+  expect "app-container='$AC': Sperre auf dem Deploy-Pfad genau einmal" "1" "$(grep -c "^flock $(cd "$SRV" && pwd -P)/.deploy.lock$" "$WORK/fake.log")"
   expect "app-container='$AC': Dateien eingespielt" "compose neu|nginx neu|" "$(content)"
 done
 
