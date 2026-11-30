@@ -45,6 +45,21 @@ if [ "$1" = "exec" ]; then
 fi
 exit 0
 FAKE
+cat > "$BIN/flock" <<'FAKE'
+#!/bin/bash
+# Attrappe (macOS hat kein flock): Sperre immer erhalten, außer FAKE_FLOCK_FAIL=1
+echo "flock $*" >> "$FAKE_LOG"
+[ "${FAKE_FLOCK_FAIL:-}" = "1" ] && exit 1
+exit 0
+FAKE
+REAL_GREP="$(command -v grep)"
+cat > "$BIN/grep" <<'FAKE'
+#!/bin/bash
+# Attrappe: der Geheimnis-Scan (erkennbar am Muster AKIA) scheitert mit Exit 2, wenn FAKE_GREP_FAIL=1
+if [ "${FAKE_GREP_FAIL:-}" = "1" ]; then case "$*" in *AKIA*) exit 2 ;; esac; fi
+exec "$REAL_GREP" "$@"
+FAKE
+export REAL_GREP
 chmod +x "$BIN"/*
 
 hash_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -141,6 +156,12 @@ sk_live_abcdefghijklmnop12
 proxy_set_header Authorization "Bearer abcdefghijklmnopqrstuvwxyz012";
 set $x 1; # password = hunter2hunter2
 SECRETS
+echo "== Geheimnis-Prüfung scheitert (grep Exit 2): nicht schreiben"
+setup
+run FAKE_GREP_FAIL=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "Lauf rot"; else fail "Lauf nicht rot"; fi
+expect "Serverdatei unverändert" "$OLD" "$(flat "$SRVFILE")"
+
 echo "== Normale nginx-Zeilen sind kein Geheimnis"
 setup; printf 'events {}\nhttp {\n  auth_basic_user_file /etc/nginx/htpasswd;\n  proxy_set_header Host $host;\n  limit_req_zone $binary_remote_addr zone=a:10m rate=5r/s;\n}\n' > "$STG"
 run; RC=$?
@@ -151,6 +172,14 @@ setup
 EXPECT=0000 run; RC=$?
 if [ "$RC" -ne 0 ]; then ok "Lauf rot"; else fail "Lauf nicht rot"; fi
 expect "Serverdatei unverändert" "$OLD" "$(flat "$SRVFILE")"
+
+echo "== Sperre nicht erhalten: nichts geschrieben"
+setup
+run FAKE_FLOCK_FAIL=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "Lauf rot"; else fail "Lauf nicht rot"; fi
+expect "Serverdatei unverändert" "$OLD" "$(flat "$SRVFILE")"
+setup
+run; expect "Sperre wird je Lauf genommen" "1" "$(grep -c '^flock' "$WORK/fake.log")"
 
 echo "== Container läuft nicht: nichts geschrieben"
 setup
@@ -169,7 +198,7 @@ expect "Symlink-Ziel unverändert" "$OLD" "$(flat "$WORK/echt.conf")"
 
 echo "== Pfad außerhalb /opt/apps: abgelehnt (Originalskript)"
 setup
-for bad in /etc/passwd /opt/apps/x/../../etc/passwd; do
+for bad in /etc/passwd /opt/apps/x/../../etc/passwd /opt/apps/x/./nginx.conf /opt/apps//x/nginx.conf; do
   extract "$bad"
   env PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_TARGET="$SRVFILE" IN_STAGE_FILE="$STG" IN_EXPECT_SHA="$(hash_of "$STG")" bash "$WORK/orig.sh" > "$WORK/out" 2>&1; RC=$?
   if [ "$RC" -ne 0 ] && grep -q 'nginx-server-path' "$WORK/out"; then ok "abgelehnt: $bad"; else fail "nicht abgelehnt: $bad"; fi

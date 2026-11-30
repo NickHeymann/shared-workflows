@@ -153,8 +153,8 @@ jobs:
             trap on_exit EXIT
 
             # Eingaben prüfen
-            if ! printf '%s' "$TARGET" | grep -qE '^/opt/apps/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' || printf '%s' "$TARGET" | grep -qF '..'; then
-              echo "::error::nginx-server-path: ungültig (erlaubt: absoluter Pfad unter /opt/apps/, kein ..)"
+            if ! printf '%s' "$TARGET" | grep -qE '^/opt/apps/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' || printf '%s' "$TARGET" | grep -qE '(^|/)\.{1,2}(/|$)'; then
+              echo "::error::nginx-server-path: ungültig (erlaubt: kanonischer absoluter Pfad unter /opt/apps/, kein . und kein .. als Teil)"
               exit 1
             fi
             if ! printf '%s' "$CONTAINER" | grep -qE '^[A-Za-z0-9][A-Za-z0-9_.-]*$'; then
@@ -180,8 +180,27 @@ jobs:
               echo "::error::Hash der hochgeladenen Datei weicht vom Commit ab (Übertragung). Nichts verändert."
               exit 1
             fi
-            if grep -qiE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -e 'AKIA[0-9A-Z]{16}' -e '(ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}' -e 'github_pat_[A-Za-z0-9_]{20,}' -e 'xox[abprs]-[A-Za-z0-9-]{10,}' -e '(sk|rk|pk)_(live|test)_[A-Za-z0-9]{16,}' -e 'bearer[[:space:]]+[A-Za-z0-9._~+/=-]{24,}' -e '(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+=_.-]{8,}' "$SRC"; then
+            set +e
+            grep -qiE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -e 'AKIA[0-9A-Z]{16}' -e '(ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}' -e 'github_pat_[A-Za-z0-9_]{20,}' -e 'xox[abprs]-[A-Za-z0-9-]{10,}' -e '(sk|rk|pk)_(live|test)_[A-Za-z0-9]{16,}' -e 'bearer[[:space:]]+[A-Za-z0-9._~+/=-]{24,}' -e '(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+=_.-]{8,}' "$SRC"
+            SCAN_RC=$?
+            set -e
+            if [ "$SCAN_RC" -eq 0 ]; then
               echo "::error::Die Datei enthält ein Geheimnis-Muster. Nichts verändert."
+              exit 1
+            elif [ "$SCAN_RC" -ne 1 ]; then
+              echo "::error::Geheimnis-Prüfung ist fehlgeschlagen (grep Exit $SCAN_RC). Nichts verändert."
+              exit 1
+            fi
+
+            # Serversperre je Zielpfad: nie zwei Läufe gleichzeitig an derselben Datei
+            if ! command -v flock >/dev/null 2>&1; then
+              echo "::error::flock fehlt am Server. Nichts verändert."
+              exit 1
+            fi
+            LOCK="/tmp/nginx-config.$(printf '%s' "$TARGET" | sha256sum | cut -c1-16).lock"
+            exec 9>"$LOCK"
+            if ! flock -w 120 9; then
+              echo "::error::Sperre $LOCK nicht erhalten (anderer Lauf an derselben Datei). Nichts verändert."
               exit 1
             fi
 
@@ -203,7 +222,7 @@ jobs:
             echo "nginx-Konfiguration $TARGET weicht ab (Server ${OLD_HASH:0:12}, Repo ${NEW_HASH:0:12}), wird eingespielt."
 
             # Sicherung, dann in dieselbe Inode schreiben
-            BAK="$TARGET.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+            BAK="$TARGET.bak-$(date -u +%Y%m%dT%H%M%SZ)-$$"
             cp -p "$TARGET" "$BAK"
             if [ "$(hash_of "$BAK")" != "$OLD_HASH" ]; then
               echo "::error::Sicherung $BAK stimmt nicht mit der Serverdatei überein. Nichts verändert."
