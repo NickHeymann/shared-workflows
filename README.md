@@ -220,6 +220,36 @@ laufen per `eval` im selben Skript. Neue Werte also immer so übergeben, nie als
 Test: `tests/test-expression-length.sh` (rot ab 21000, Warnung ab 18000; Rotprobe mit der Fassung
 von v1.8.1 muss rot werden).
 
+## nginx-Konfiguration ausrollen (`nginx-config.yml`)
+
+Eigener wiederverwendbarer Workflow, unabhängig von der Version von `deploy-hetzner.yml`
+(Opt-in: Repos ohne Aufruf ändern sich nicht). Für Seiten, deren nginx-Datei am Server als
+Einzeldatei in den Container eingehängt ist (`/opt/apps/<app>/nginx.conf`) und bisher von Hand
+gepflegt wurde. Als zweiter Job nach dem Deploy aufrufen:
+
+```yaml
+  nginx-config:
+    needs: deploy
+    uses: NickHeymann/shared-workflows/.github/workflows/nginx-config.yml@v2.1.0
+    with:
+      nginx-config: nginx.conf
+      nginx-server-path: /opt/apps/<app>/nginx.conf
+      nginx-container: <app>-nginx
+    secrets: inherit
+```
+
+Ablauf am Server: sha256 der Repo-Datei gegen die Serverdatei. Gleich: nichts tun. Verschieden:
+Sicherung `<datei>.bak-<UTC-Zeitstempel>`, neue Fassung in dieselbe Inode schreiben (`cat neu > datei`,
+kein `mv`, sonst sähe der Bind-Mount sie nicht), Kontrolle, dass der Container die neue Fassung liest,
+`nginx -t`, dann `nginx -s reload` (kein Neustart). Scheitert ein Schritt nach dem Schreiben, wird die
+Sicherung zurückgeschrieben und der Lauf wird rot. Nie geschrieben wird bei leerer Datei, Pfad außerhalb
+`/opt/apps/` oder Geheimnis-Muster in der Datei. Alte Sicherungen räumt der Workflow nicht auf.
+Vorbedingung beim Aufnehmen: die Repo-Datei ist Byte für Byte die Serverdatei, sonst rollt der erste
+Lauf eine abweichende Serverfassung zurück. Test: `tests/test-nginx-config.sh`.
+Der ältere Weg `server-config-files` mit `nginx-config-container` in `deploy-hetzner.yml` (ab v1.8.0)
+tauscht die Datei mit neuer Inode aus und braucht einen Neustart des Containers; die beiden Wege nicht
+für dieselbe Datei mischen.
+
 ## Tooling (on the Mac, ~/.claude/scripts/ci/)
 
 | Script | Purpose |
