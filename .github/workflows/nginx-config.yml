@@ -1,0 +1,250 @@
+name: nginx-Konfiguration ausrollen (Hetzner)
+
+# Rollt eine nginx-Konfiguration aus dem Repo auf den Hetzner-Server aus, ohne Container-Neustart.
+# Eigenständig und unabhängig von der Version von deploy-hetzner.yml: als zweiter Job nach dem
+# Deploy aufrufen (needs: deploy). Opt-in: ohne Aufruf ändert sich nichts.
+#
+# Ablauf am Server: sha256 gegen die Serverdatei; gleich = nichts tun. Verschieden: Sicherung
+# <datei>.bak-<UTC>, neue Fassung in dieselbe Inode schreiben (cat neu > datei, kein mv), nginx -t im
+# Container, bei Fehler Sicherung zurückschreiben und rot, sonst nginx -s reload.
+# Nie schreiben bei leerer Datei oder Geheimnis-Muster.
+#
+# Aufruf (Beispiel):
+#   nginx-config:
+#     needs: deploy
+#     uses: NickHeymann/shared-workflows/.github/workflows/nginx-config.yml@v2.1.0
+#     with:
+#       nginx-config: nginx.conf
+#       nginx-server-path: /opt/apps/<app>/nginx.conf
+#       nginx-container: <app>-nginx
+#     secrets: inherit
+
+on:
+  workflow_call:
+    inputs:
+      nginx-config:
+        description: 'Relativer Pfad der nginx-Datei im Repo (z. B. nginx.conf).'
+        required: true
+        type: string
+      nginx-server-path:
+        description: 'Absoluter Pfad der Datei am Server (unter /opt/apps/), die als Einzeldatei in den Container eingehängt ist.'
+        required: true
+        type: string
+      nginx-container:
+        description: 'Name des nginx-Containers am Server.'
+        required: true
+        type: string
+      nginx-container-path:
+        description: 'Pfad der Datei im Container (zur Kontrolle, dass der Container die neue Fassung sieht).'
+        required: false
+        type: string
+        default: '/etc/nginx/nginx.conf'
+      runner:
+        description: 'Runner (Standard self-hosted, wie deploy-hetzner.yml).'
+        required: false
+        type: string
+        default: 'self-hosted'
+
+concurrency:
+  group: nginx-config-${{ inputs.nginx-server-path }}
+  cancel-in-progress: false
+
+jobs:
+  nginx-config:
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ${{ inputs.nginx-config }}
+          sparse-checkout-cone-mode: false
+
+      - name: Datei im Repo prüfen und für den Upload bereitstellen
+        id: src
+        env:
+          IN_CONFIG: ${{ inputs.nginx-config }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$IN_CONFIG" | grep -qE '^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' || printf '%s' "$IN_CONFIG" | grep -qF '..'; then
+            echo "::error::nginx-config: ungültiger Pfad (relativ, A-Z a-z 0-9 . _ - und /, kein ..)"
+            exit 1
+          fi
+          if [ ! -f "$IN_CONFIG" ] || [ -L "$IN_CONFIG" ]; then
+            echo "::error::nginx-config: '$IN_CONFIG' ist im Repo keine normale Datei"
+            exit 1
+          fi
+          if [ ! -s "$IN_CONFIG" ]; then
+            echo "::error::nginx-config: '$IN_CONFIG' ist leer, nichts wird geschrieben"
+            exit 1
+          fi
+          mkdir -p .nginx-config-stage
+          cp "$IN_CONFIG" .nginx-config-stage/nginx.conf
+          echo "sha=$(sha256sum .nginx-config-stage/nginx.conf | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "dir=nginx-config-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> "$GITHUB_OUTPUT"
+
+      - name: Staging am Server anlegen
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: 46.224.6.69
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          timeout: 30s
+          command_timeout: 2m
+          script: |
+            rm -rf "/tmp/${{ steps.src.outputs.dir }}"
+            mkdir -m 700 "/tmp/${{ steps.src.outputs.dir }}"
+
+      - name: Datei hochladen
+        uses: burnett01/rsync-deployments@7.0.1
+        with:
+          switches: -az --delete
+          path: .nginx-config-stage/
+          remote_path: /tmp/${{ steps.src.outputs.dir }}/
+          remote_host: 46.224.6.69
+          remote_user: root
+          remote_key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Auf dem Server vergleichen, einspielen, prüfen, neu laden
+        id: apply
+        uses: appleboy/ssh-action@v1.2.5
+        env:
+          IN_STAGE_FILE: /tmp/${{ steps.src.outputs.dir }}/nginx.conf
+          IN_EXPECT_SHA: ${{ steps.src.outputs.sha }}
+          IN_TARGET: ${{ inputs.nginx-server-path }}
+          IN_CONTAINER: ${{ inputs.nginx-container }}
+          IN_CONTAINER_PATH: ${{ inputs.nginx-container-path }}
+        with:
+          host: 46.224.6.69
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          timeout: 30s
+          command_timeout: 5m
+          envs: IN_STAGE_FILE,IN_EXPECT_SHA,IN_TARGET,IN_CONTAINER,IN_CONTAINER_PATH
+          script: |
+            set -euo pipefail
+            SRC="$IN_STAGE_FILE"
+            TARGET="$IN_TARGET"
+            CONTAINER="$IN_CONTAINER"
+            CPATH="${IN_CONTAINER_PATH:-/etc/nginx/nginx.conf}"
+            BAK=""
+            WROTE=0
+            DONE=0
+
+            hash_of() { local out; out=$(sha256sum "$1") || return 1; printf '%s' "${out%% *}"; }
+            inode_of() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
+            restore() {
+              if [ -n "$BAK" ] && [ -f "$BAK" ]; then
+                if cat "$BAK" > "$TARGET"; then
+                  echo "Sicherung zurückgeschrieben: $BAK -> $TARGET"
+                else
+                  echo "::error::Zurückschreiben fehlgeschlagen, Sicherung liegt unter $BAK"
+                fi
+              fi
+            }
+            on_exit() {
+              local rc=$?
+              if [ "$WROTE" = "1" ] && [ "$DONE" != "1" ]; then
+                echo "::error::Abbruch nach dem Schreiben, die Serverdatei wird aus der Sicherung wiederhergestellt."
+                restore
+              fi
+              exit "$rc"
+            }
+            trap on_exit EXIT
+
+            # Eingaben prüfen
+            if ! printf '%s' "$TARGET" | grep -qE '^/opt/apps/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' || printf '%s' "$TARGET" | grep -qF '..'; then
+              echo "::error::nginx-server-path: ungültig (erlaubt: absoluter Pfad unter /opt/apps/, kein ..)"
+              exit 1
+            fi
+            if ! printf '%s' "$CONTAINER" | grep -qE '^[A-Za-z0-9][A-Za-z0-9_.-]*$'; then
+              echo "::error::nginx-container: ungültiger Containername"
+              exit 1
+            fi
+            if ! printf '%s' "$CPATH" | grep -qE '^/[A-Za-z0-9._/-]+$' || printf '%s' "$CPATH" | grep -qF '..'; then
+              echo "::error::nginx-container-path: ungültig"
+              exit 1
+            fi
+
+            # Hochgeladene Datei prüfen: vorhanden, nicht leer, unverändert übertragen, kein Geheimnis
+            if [ ! -f "$SRC" ] || [ -L "$SRC" ]; then
+              echo "::error::Hochgeladene Datei fehlt. Nichts verändert."
+              exit 1
+            fi
+            if [ ! -s "$SRC" ] || ! grep -q '[^[:space:]]' "$SRC"; then
+              echo "::error::Die Datei aus dem Repo ist leer. Nichts verändert."
+              exit 1
+            fi
+            NEW_HASH=$(hash_of "$SRC")
+            if [ "$NEW_HASH" != "$IN_EXPECT_SHA" ]; then
+              echo "::error::Hash der hochgeladenen Datei weicht vom Commit ab (Übertragung). Nichts verändert."
+              exit 1
+            fi
+            if grep -qiE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -e 'AKIA[0-9A-Z]{16}' -e '(ghp|gho|ghs|ghu)_[A-Za-z0-9]{30,}' -e 'github_pat_[A-Za-z0-9_]{20,}' -e 'xox[abprs]-[A-Za-z0-9-]{10,}' -e '(sk|rk|pk)_(live|test)_[A-Za-z0-9]{16,}' -e 'bearer[[:space:]]+[A-Za-z0-9._~+/=-]{24,}' -e '(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9/+=_.-]{8,}' "$SRC"; then
+              echo "::error::Die Datei enthält ein Geheimnis-Muster. Nichts verändert."
+              exit 1
+            fi
+
+            # Ziel prüfen: muss eine normale Datei sein (Bind-Mount einer Einzeldatei)
+            if [ ! -f "$TARGET" ] || [ -L "$TARGET" ]; then
+              echo "::error::$TARGET ist keine normale Datei am Server. Nichts verändert."
+              exit 1
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" != "true" ]; then
+              echo "::error::nginx-Container $CONTAINER läuft nicht. Nichts verändert."
+              exit 1
+            fi
+
+            OLD_HASH=$(hash_of "$TARGET")
+            if [ "$OLD_HASH" = "$NEW_HASH" ]; then
+              echo "nginx-Konfiguration $TARGET: gleich, nichts zu tun (sha256 ${NEW_HASH:0:12})."
+              exit 0
+            fi
+            echo "nginx-Konfiguration $TARGET weicht ab (Server ${OLD_HASH:0:12}, Repo ${NEW_HASH:0:12}), wird eingespielt."
+
+            # Sicherung, dann in dieselbe Inode schreiben
+            BAK="$TARGET.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+            cp -p "$TARGET" "$BAK"
+            if [ "$(hash_of "$BAK")" != "$OLD_HASH" ]; then
+              echo "::error::Sicherung $BAK stimmt nicht mit der Serverdatei überein. Nichts verändert."
+              exit 1
+            fi
+            INODE_BEFORE=$(inode_of "$TARGET")
+            WROTE=1
+            cat "$SRC" > "$TARGET"
+            if [ "$(inode_of "$TARGET")" != "$INODE_BEFORE" ]; then
+              echo "::error::Die Inode von $TARGET hat sich geändert, der Bind-Mount sähe die Datei nicht."
+              exit 1
+            fi
+            if [ "$(hash_of "$TARGET")" != "$NEW_HASH" ]; then
+              echo "::error::Serverdatei nach dem Schreiben nicht gleich dem Commit."
+              exit 1
+            fi
+
+            # Sieht der Container die neue Fassung? Dann nginx -t
+            C_HASH=$(docker exec "$CONTAINER" cat "$CPATH" | sha256sum | cut -d' ' -f1) || C_HASH=""
+            if [ "$C_HASH" != "$NEW_HASH" ]; then
+              echo "::error::Container $CONTAINER sieht $CPATH nicht in der neuen Fassung (Mount auf anderer Inode oder falscher Pfad). Rückrollen."
+              exit 1
+            fi
+            if ! docker exec "$CONTAINER" nginx -t; then
+              echo "::error::nginx -t lehnt die neue Konfiguration ab. Rückrollen."
+              exit 1
+            fi
+            if ! docker exec "$CONTAINER" nginx -s reload; then
+              echo "::error::nginx -s reload ist fehlgeschlagen. Rückrollen."
+              exit 1
+            fi
+            DONE=1
+            echo "nginx-Konfiguration $TARGET eingespielt, nginx -t ok, nginx neu geladen. Sicherung: $BAK"
+
+      - name: Staging am Server entfernen
+        if: always() && steps.src.outputs.dir != ''
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: 46.224.6.69
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          timeout: 30s
+          command_timeout: 1m
+          script: rm -rf "/tmp/${{ steps.src.outputs.dir }}"
