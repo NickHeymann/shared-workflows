@@ -36,6 +36,7 @@ cat > "$BIN/flock" <<'FAKE'
 #!/bin/bash
 # Attrappe: ohne echte Sperre (die Sperre prüft test-quick-deploy.sh), führt den Befehl aus
 [ "$1" = "-w" ] && shift 2
+case "$1" in *.deploy.lock) echo "flock $1" >> "${FAKE_LOG:-/dev/null}" ;; esac
 shift
 exec "$@"
 FAKE
@@ -83,7 +84,7 @@ setup() { # -> $SRV (deploy-path), $STG (Staging am Ziel), alte Dateien am Ziel,
   : > "$WORK/fake.log"
 }
 run_full() { # extra-env... (Namen=Wert) -> Exit-Code des Deploy-Skripts; Ausgabe in $WORK/full.out
-  INPUT_DEPLOY_PATH="$SRV" INPUT_APP_CONTAINER=app INPUT_STATEFUL_SERVICES="" GITHUB_SHA_VALUE="" \
+  INPUT_DEPLOY_PATH="$SRV" INPUT_APP_CONTAINER="${APP_CONTAINER-app}" INPUT_STATEFUL_SERVICES="" GITHUB_SHA_VALUE="" \
     INPUT_NGINX_CONFIG_CONTAINER="${NGINX_CONTAINER-nickheymann-nginx}" INPUT_NGINX_CONFIG_FILE="${NGINX_FILE-nginx.conf}" \
     NEEDS_CONFIG_HASHES="docker-compose.yml=$HC,nginx.conf=$HN" CFG_STAGE_VALUE="$STG" \
     "$EXTRACT" "$WF" full-deploy "Deploy to Hetzner" --key script > "$WORK/full.sh"
@@ -162,6 +163,16 @@ env PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" GHCR_TOKEN=x EXPECTED_BASE="" ba
 expect "Datei außerhalb unverändert" "fremd" "$(cat "$WORK/draussen/nginx.conf")"
 expect "keine Sicherung außerhalb" "0" "$(find "$WORK/draussen" -name '*.bak-*' | wc -l | tr -d ' ')"
 expect "kein compose pull" "0" "$(grep -c '^docker compose pull' "$WORK/fake.log")"
+
+echo "== Deploy-Sperre mit server-config-files: genau eine Sperre je Pfad, mit und ohne app-container"
+# Zweimal dieselbe Datei im selben Skript zu sperren würde sich selbst blockieren (flock je geöffneter Datei).
+for AC in app ""; do
+  setup
+  APP_CONTAINER="$AC" run_full FAKE_NGINX_HASH="$HN" FAKE_LABEL=1111111111111111111111111111111111111111; RC=$?
+  expect "app-container='$AC': Exit 0" "0" "$RC"
+  expect "app-container='$AC': Sperre auf dem Deploy-Pfad genau einmal" "1" "$(grep -c "^flock $SRV/.deploy.lock$" "$WORK/fake.log")"
+  expect "app-container='$AC': Dateien eingespielt" "compose neu|nginx neu|" "$(content)"
+done
 
 echo "== Ergebnis: $PASS ok, $FAIL fehlend"
 [ "$FAIL" -eq 0 ]

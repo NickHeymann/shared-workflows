@@ -1137,19 +1137,25 @@ jobs:
 
             cd "${IN_DEPLOY_PATH:-}"
 
+            # Sperre für den Hauptpfad UND alle Extra-Pfade, damit auch dort kein Quick- oder
+            # Full-Deploy parallel läuft. Sie gilt für jeden Full-Deploy, auch ohne app-container
+            # und ohne server-config-files, und liegt vor dem ersten schreibenden Schritt am Ziel
+            # (Basis-Vermerk, Konfigurationsdateien, Pull, compose up). Die Pfade werden sortiert
+            # gesperrt (einheitliche Reihenfolge, kein Verklemmen zweier Läufe mit vertauschten
+            # Haupt- und Extra-Pfaden). Der Deploy-Pfad ist immer dabei: ein zweites Sperren
+            # derselben Datei in diesem Skript würde sich selbst blockieren (flock je geöffneter
+            # Datei), darum nimmt der server-config-files-Zweig unten keine eigene Sperre mehr.
+            LOCK_PATHS=$(printf '%s\n%s\n' "${IN_DEPLOY_PATH:-}" "${IN_EXTRA_DEPLOY_PATHS:-}" | xargs -n1 | LC_ALL=C sort -u)
+            for lock_path in $LOCK_PATHS; do
+              if ! acquire_deploy_lock "$lock_path" 300; then
+                exit 1
+              fi
+            done
+
             # Basis-Vermerk ungültig machen, BEVOR das Ziel verändert wird (nur bei Repos
             # mit Quick-Deploy). Er wird erst nach vollständigem Erfolg neu geschrieben;
             # bricht der Deploy dazwischen ab, fällt der nächste Lauf auf Full-Deploy zurück.
             if [ -n "${IN_APP_CONTAINER:-}" ]; then
-              # Sperre für den Hauptpfad UND alle Extra-Pfade, damit auch dort kein Quick- oder
-              # Full-Deploy parallel läuft. Die Pfade werden sortiert gesperrt (einheitliche
-              # Reihenfolge, kein Verklemmen zweier Läufe mit vertauschten Haupt- und Extra-Pfaden).
-              LOCK_PATHS=$(printf '%s\n%s\n' "${IN_DEPLOY_PATH:-}" "${IN_EXTRA_DEPLOY_PATHS:-}" | xargs -n1 | LC_ALL=C sort -u)
-              for lock_path in $LOCK_PATHS; do
-                if ! acquire_deploy_lock "$lock_path" 300; then
-                  exit 1
-                fi
-              done
               # Entscheidungsbasis unter der Sperre erneut prüfen: hat inzwischen ein anderer Lauf
               # (z. B. ein am Server weiterlaufender abgebrochener Deploy) einen anderen Stand
               # ausgerollt als der, auf dem detect-changes entschieden hat, nicht überschreiben.
@@ -1344,12 +1350,7 @@ jobs:
             if [ -n "$SERVER_CONFIG_HASHES" ]; then
               IFS=',' read -r -a CONFIG_ENTRIES <<< "$SERVER_CONFIG_HASHES"
               trap config_rollback EXIT
-              # Ohne Quick-Deploy-Sperre oben (kein app-container) hier die Sperre für den Deploy-Pfad.
-              if [ -z "${IN_APP_CONTAINER:-}" ]; then
-                if ! acquire_deploy_lock "$CONFIG_DIR" 300; then
-                  exit 1
-                fi
-              fi
+              # Die Sperre für den Deploy-Pfad ($CONFIG_DIR) hält dieses Skript schon (siehe oben).
               if ! config_validate; then exit 1; fi
               CONFIG_ARMED=1
               if ! config_install; then exit 1; fi
