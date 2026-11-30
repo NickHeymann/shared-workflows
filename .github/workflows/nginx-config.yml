@@ -6,7 +6,13 @@ name: nginx-Konfiguration ausrollen (Hetzner)
 #
 # Ablauf am Server: sha256 gegen die Serverdatei; gleich = nichts tun. Verschieden: Sicherung
 # <datei>.bak-<UTC>, neue Fassung in dieselbe Inode schreiben (cat neu > datei, kein mv), nginx -t im
-# Container, bei Fehler Sicherung zurückschreiben und rot, sonst nginx -s reload.
+# Container, bei Fehler Sicherung zurückschreiben und rot, sonst nginx -s reload. Das gesendete
+# Signal gilt nicht als Erfolg: danach muss der Master mit unveränderter PID laufen, alle Worker
+# müssen neu sein und das Container-Protokoll seit dem Reload darf kein [emerg], [alert] oder
+# [crit] enthalten, sonst Rücknahme auf die Sicherung (und erneuter Reload) und rot.
+# Sperre: dieselbe wie deploy-hetzner.yml (flock auf <deploy-path>/.deploy.lock, 300 s Frist),
+# damit Deploy und nginx-config nie gleichzeitig schreiben, auch nicht nach einem Abbruch
+# (cancel-in-progress) mit am Server weiterlaufendem Deploy.
 # Nie schreiben bei leerer Datei oder Geheimnis-Muster.
 #
 # Aufruf (Beispiel):
@@ -39,6 +45,11 @@ on:
         required: false
         type: string
         default: '/etc/nginx/nginx.conf'
+      deploy-path:
+        description: 'Deploy-Pfad der App am Server (wie deploy-path von deploy-hetzner.yml). Dessen .deploy.lock dient als Sperre. Leer: Ordner von nginx-server-path. nginx-server-path muss darunter liegen.'
+        required: false
+        type: string
+        default: ''
       runner:
         description: 'Runner (Standard self-hosted, wie deploy-hetzner.yml).'
         required: false
@@ -114,21 +125,24 @@ jobs:
           IN_TARGET: ${{ inputs.nginx-server-path }}
           IN_CONTAINER: ${{ inputs.nginx-container }}
           IN_CONTAINER_PATH: ${{ inputs.nginx-container-path }}
+          IN_DEPLOY_PATH: ${{ inputs.deploy-path }}
         with:
           host: 46.224.6.69
           username: root
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           timeout: 30s
-          command_timeout: 5m
-          envs: IN_STAGE_FILE,IN_EXPECT_SHA,IN_TARGET,IN_CONTAINER,IN_CONTAINER_PATH
+          command_timeout: 10m
+          envs: IN_STAGE_FILE,IN_EXPECT_SHA,IN_TARGET,IN_CONTAINER,IN_CONTAINER_PATH,IN_DEPLOY_PATH
           script: |
             set -euo pipefail
             SRC="$IN_STAGE_FILE"
             TARGET="$IN_TARGET"
             CONTAINER="$IN_CONTAINER"
             CPATH="${IN_CONTAINER_PATH:-/etc/nginx/nginx.conf}"
+            RELOAD_WAIT="${NGINX_RELOAD_WAIT_S:-20}"
             BAK=""
             WROTE=0
+            RELOADED=0
             DONE=0
 
             hash_of() { local out; out=$(sha256sum "$1") || return 1; printf '%s' "${out%% *}"; }
@@ -144,13 +158,87 @@ jobs:
             }
             on_exit() {
               local rc=$?
+              # Während der Rücknahme keine weiteren Signale: sie läuft zu Ende (SIGKILL bleibt unabwendbar)
+              trap '' TERM HUP INT
               if [ "$WROTE" = "1" ] && [ "$DONE" != "1" ]; then
                 echo "::error::Abbruch nach dem Schreiben, die Serverdatei wird aus der Sicherung wiederhergestellt."
                 restore
+                if [ "$RELOADED" = "1" ]; then
+                  # Das Signal ging schon raus: nginx läuft evtl. mit der verworfenen Fassung. Alte Fassung neu
+                  # laden und wie im Vorwärtsweg belegen, noch unter der gehaltenen Sperre (sie endet erst mit dem Skript).
+                  if docker exec "$CONTAINER" nginx -t && reload_checked "Rücknahme" 1; then
+                    echo "Rücknahme: alte Fassung übernommen (belegt)."
+                  else
+                    echo "::error::Rücknahme nicht belegt: ob nginx in $CONTAINER die alte Fassung läuft, ist ungeklärt. Container prüfen, Sicherung liegt unter $BAK."
+                    [ "$rc" -ne 0 ] || rc=1
+                  fi
+                fi
               fi
               exit "$rc"
             }
             trap on_exit EXIT
+            # Abbruch von außen (Verbindung weg, Abbruch durch GitHub): ebenfalls über on_exit zurücknehmen
+            trap 'exit 143' TERM
+            trap 'exit 129' HUP
+            trap 'exit 130' INT
+
+            # Prozesse im Container: je Zeile "M <pid>" (Master) oder "W <pid>" (Worker, ohne auslaufende)
+            nginx_procs() {
+              docker exec "$CONTAINER" sh -c 'for d in /proc/[0-9]*; do c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null) || continue; case "$c" in "nginx: worker process is shutting down"*) ;; "nginx: master process"*) echo "M ${d#/proc/}" ;; "nginx: worker process"*) echo "W ${d#/proc/}" ;; esac; done'
+            }
+            # Beleg nach dem Reload: Master mit gleicher PID, mindestens ein Worker und alle Worker neu
+            reload_applied() { # alte-worker-liste master-vorher
+              local st m w ok_w=1 p
+              st=$(nginx_procs) || return 1
+              m=$(printf '%s\n' "$st" | sed -n 's/^M //p')
+              w=$(printf '%s\n' "$st" | sed -n 's/^W //p')
+              [ "$m" = "$2" ] && [ -n "$w" ] || return 1
+              for p in $w; do
+                if grep -qxF "$p" <<< "$1"; then ok_w=0; fi
+              done
+              [ "$ok_w" = "1" ]
+            }
+            # Reload senden und belegen (Vorwärtsweg und Rücknahme): Zustand vorher, Signal, Master gleich mit
+            # ausschließlich neuen Workern, kein [emerg]/[alert]/[crit] im Protokoll seit dem Signal.
+            reload_checked() { # bezeichnung [leer-ok]
+              local what="$1" leer_ok="${2:-0}" procs master workers since waited=0 log_out
+              procs=$(nginx_procs) || procs=""
+              master=$(printf '%s\n' "$procs" | sed -n 's/^M //p')
+              workers=$(printf '%s\n' "$procs" | sed -n 's/^W //p')
+              # Vorwärtsweg streng: Master und mindestens ein Worker. Rücknahme (leer-ok=1): ein Master genügt, denn
+              # waren alle neuen Worker gescheitert, ist genau das Reload-Signal der Weg zu Workern mit der alten Fassung.
+              if [ -z "$master" ] || [ "$(printf '%s\n' "$master" | wc -l | tr -d ' ')" != "1" ] || { [ -z "$workers" ] && [ "$leer_ok" != "1" ]; }; then
+                echo "::error::$what: im Container $CONTAINER ist kein eindeutiger nginx-Master (mit Workern) lesbar. Nicht belegbar, nichts gesendet."
+                return 1
+              fi
+              since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+              RELOADED=1
+              if ! docker exec "$CONTAINER" nginx -s reload; then
+                echo "::error::$what: nginx -s reload ist fehlgeschlagen."
+                return 1
+              fi
+              # Das Signal ist noch kein Erfolg: warten, bis der Master (gleiche PID) mit ausschließlich neuen Workern läuft
+              until reload_applied "$workers" "$master"; do
+                waited=$((waited + 1))
+                if [ "$waited" -gt "$RELOAD_WAIT" ]; then
+                  echo "::error::$what: binnen ${RELOAD_WAIT}s kein Master $master mit ausschließlich neuen Workern in $CONTAINER, die Konfiguration wurde nicht übernommen."
+                  return 1
+                fi
+                sleep 1
+              done
+              if ! log_out=$(docker logs --since "$since" "$CONTAINER" 2>&1); then
+                echo "::error::$what: das Protokoll von $CONTAINER seit dem Reload ist nicht lesbar, nicht belegbar."
+                return 1
+              fi
+              # Ohne Pipe prüfen: grep -q in einer Pipe beendet den Schreiber früh (SIGPIPE, Status 141 unter pipefail)
+              if grep -qE '\[(emerg|alert|crit)\]' <<< "$log_out"; then
+                echo "::error::$what: das Protokoll von $CONTAINER seit dem Reload enthält [emerg], [alert] oder [crit]."
+                grep -E '\[(emerg|alert|crit)\]' <<< "$log_out" | tail -n 5 || true
+                return 1
+              fi
+              REPORT_MASTER="$master"
+              return 0
+            }
 
             # Eingaben prüfen
             if ! printf '%s' "$TARGET" | grep -qE '^/opt/apps/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' || printf '%s' "$TARGET" | grep -qE '(^|/)\.{1,2}(/|$)'; then
@@ -165,6 +253,16 @@ jobs:
               echo "::error::nginx-container-path: ungültig"
               exit 1
             fi
+
+            DEPLOY_PATH="${IN_DEPLOY_PATH:-$(dirname "$TARGET")}"
+            if ! printf '%s' "$DEPLOY_PATH" | grep -qE '^/opt/apps/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' || printf '%s' "$DEPLOY_PATH" | grep -qE '(^|/)\.{1,2}(/|$)'; then
+              echo "::error::deploy-path: ungültig (erlaubt: kanonischer absoluter Pfad unter /opt/apps/, kein . und kein .. als Teil)"
+              exit 1
+            fi
+            case "$TARGET" in
+              "$DEPLOY_PATH"/*) ;;
+              *) echo "::error::nginx-server-path liegt nicht unter deploy-path ($DEPLOY_PATH). Nichts verändert."; exit 1 ;;
+            esac
 
             # Hochgeladene Datei prüfen: vorhanden, nicht leer, unverändert übertragen, kein Geheimnis
             if [ ! -f "$SRC" ] || [ -L "$SRC" ]; then
@@ -192,15 +290,47 @@ jobs:
               exit 1
             fi
 
-            # Serversperre je Zielpfad: nie zwei Läufe gleichzeitig an derselben Datei
+            # Sperre wie deploy-hetzner.yml (flock auf <deploy-path>/.deploy.lock, util-linux): nie parallel zu
+            # einem Quick- oder Full-Deploy desselben Pfads, auch nicht, wenn GitHub einen Deploy abbricht und
+            # dessen ssh-Prozess am Server weiterläuft (er hält die Sperre bis zu seinem Ende). Die Sperre hält
+            # ein eigener Hilfsprozess, der endet, sobald dieses Skript endet. Ein zweiter Lauf wartet mit Frist
+            # und scheitert danach laut.
             if ! command -v flock >/dev/null 2>&1; then
               echo "::error::flock fehlt am Server. Nichts verändert."
               exit 1
             fi
-            LOCK="/tmp/nginx-config.$(printf '%s' "$TARGET" | sha256sum | cut -c1-16).lock"
-            exec 9>"$LOCK"
-            if ! flock -w 120 9; then
-              echo "::error::Sperre $LOCK nicht erhalten (anderer Lauf an derselben Datei). Nichts verändert."
+            acquire_deploy_lock() { # pfad frist-in-sekunden
+              local lp="$1" wait_s="$2" ok_dir ok holder ticks=0 max_ticks
+              if [ ! -d "$lp" ]; then
+                echo "::error::Deploy-Pfad $lp fehlt am Server, Deploy-Sperre nicht möglich. Nichts verändert."
+                return 1
+              fi
+              # Rückmeldung des Hilfsprozesses in einem privaten Verzeichnis (0700), das
+              # bestehen bleibt, bis die Sperre erhalten ist: kein vorgetäuschtes "gesperrt".
+              ok_dir=$(mktemp -d) || { echo "::error::mktemp fehlgeschlagen, Deploy-Sperre nicht möglich. Nichts verändert."; return 1; }
+              ok="$ok_dir/gesperrt"
+              flock -w "$wait_s" "$lp/.deploy.lock" sh -c 'echo gesperrt > "$1" || exit 1; while kill -0 "$2" 2>/dev/null; do sleep 1; done' sh "$ok" "$$" >/dev/null 2>&1 &
+              holder=$!
+              # Wartezeit begrenzt: Sperrfrist plus 30 Sekunden Reserve (5 Prüfungen je Sekunde)
+              max_ticks=$(( (wait_s + 30) * 5 ))
+              while [ ! -s "$ok" ]; do
+                if ! kill -0 "$holder" 2>/dev/null && [ ! -s "$ok" ]; then
+                  rmdir "$ok_dir" 2>/dev/null
+                  echo "::error::Deploy-Sperre $lp/.deploy.lock nach $wait_s Sekunden nicht erhalten (anderer Deploy oder nginx-config-Lauf läuft noch). Nichts verändert."
+                  return 1
+                fi
+                ticks=$((ticks + 1))
+                if [ "$ticks" -ge "$max_ticks" ]; then
+                  kill "$holder" 2>/dev/null
+                  rm -f "$ok"; rmdir "$ok_dir" 2>/dev/null
+                  echo "::error::Deploy-Sperre $lp/.deploy.lock: keine Rückmeldung des Sperr-Hilfsprozesses innerhalb der Frist. Nichts verändert."
+                  return 1
+                fi
+                sleep 0.2
+              done
+              rm -f "$ok"; rmdir "$ok_dir"
+            }
+            if ! acquire_deploy_lock "$DEPLOY_PATH" 300; then
               exit 1
             fi
 
@@ -250,12 +380,12 @@ jobs:
               echo "::error::nginx -t lehnt die neue Konfiguration ab. Rückrollen."
               exit 1
             fi
-            if ! docker exec "$CONTAINER" nginx -s reload; then
-              echo "::error::nginx -s reload ist fehlgeschlagen. Rückrollen."
+            if ! reload_checked "Reload"; then
+              echo "::error::Die neue Konfiguration ist nicht belegt übernommen. Rückrollen."
               exit 1
             fi
             DONE=1
-            echo "nginx-Konfiguration $TARGET eingespielt, nginx -t ok, nginx neu geladen. Sicherung: $BAK"
+            echo "nginx-Konfiguration $TARGET eingespielt, nginx -t ok, nginx neu geladen (Master $REPORT_MASTER unverändert, neue Worker, kein [emerg]/[alert]/[crit] im Protokoll). Sicherung: $BAK"
 
       - name: Staging am Server entfernen
         if: always() && steps.src.outputs.dir != ''

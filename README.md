@@ -230,7 +230,7 @@ gepflegt wurde. Als zweiter Job nach dem Deploy aufrufen:
 ```yaml
   nginx-config:
     needs: deploy
-    uses: NickHeymann/shared-workflows/.github/workflows/nginx-config.yml@v2.1.0
+    uses: NickHeymann/shared-workflows/.github/workflows/nginx-config.yml@v2.2.0
     with:
       nginx-config: nginx.conf
       nginx-server-path: /opt/apps/<app>/nginx.conf
@@ -241,9 +241,16 @@ gepflegt wurde. Als zweiter Job nach dem Deploy aufrufen:
 Ablauf am Server: sha256 der Repo-Datei gegen die Serverdatei. Gleich: nichts tun. Verschieden:
 Sicherung `<datei>.bak-<UTC-Zeitstempel>`, neue Fassung in dieselbe Inode schreiben (`cat neu > datei`,
 kein `mv`, sonst sähe der Bind-Mount sie nicht), Kontrolle, dass der Container die neue Fassung liest,
-`nginx -t`, dann `nginx -s reload` (kein Neustart). Scheitert ein Schritt nach dem Schreiben, wird die
-Sicherung zurückgeschrieben und der Lauf wird rot. Nie geschrieben wird bei leerer Datei, Pfad außerhalb
-`/opt/apps/` oder Geheimnis-Muster in der Datei. Alte Sicherungen räumt der Workflow nicht auf.
+`nginx -t`, dann `nginx -s reload` (kein Neustart). Ab v2.2.0 gilt der Reload erst als gelungen, wenn der
+Master mit gleicher PID läuft, alle Worker neu sind (bis 20 s) und das Container-Protokoll seit dem Reload kein
+`[emerg]`, `[alert]` oder `[crit]` zeigt. Scheitert ein Schritt nach dem Schreiben, wird die
+Sicherung zurückgeschrieben, die alte Fassung neu geladen (mit demselben Nachweis wie der Vorwärtsweg, noch unter der
+Sperre) und der Lauf wird rot; das gilt auch bei Abbruch durch TERM, HUP oder INT. Der Lauf nimmt dieselbe
+Sperre wie `deploy-hetzner.yml` (`flock` auf `<deploy-path>/.deploy.lock`, 300 s Frist); optionaler Input
+`deploy-path`, ohne Angabe der Ordner von `nginx-server-path`. Nie geschrieben wird bei leerer Datei, Pfad außerhalb
+`/opt/apps/` oder Geheimnis-Muster in der Datei. Die gemeinsame Sperre gilt nur, wenn der Deploy sie selbst nimmt:
+`deploy-hetzner.yml` sperrt nur bei gesetztem `app-container` oder `server-config-files` (und ab v1.7.x; `@v1`
+enthält keine Sperre). Sonst schützt sie nicht vor einem gleichzeitig laufenden Deploy. Alte Sicherungen räumt der Workflow nicht auf.
 Vorbedingung beim Aufnehmen: die Repo-Datei ist Byte für Byte die Serverdatei, sonst rollt der erste
 Lauf eine abweichende Serverfassung zurück. Test: `tests/test-nginx-config.sh`.
 Der ältere Weg `server-config-files` mit `nginx-config-container` in `deploy-hetzner.yml` (ab v1.8.0)
