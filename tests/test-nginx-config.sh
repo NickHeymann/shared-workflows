@@ -33,7 +33,11 @@ fi
 if [ "$1" = "logs" ]; then
   # Protokoll des Containers seit dem Reload: nur FAKE_LOG_LINE (falls gesetzt), und nur wenn schon neu geladen wurde
   [ "${FAKE_LOGS_FAIL:-}" = "1" ] && exit 1
-  [ -f "$FAKE_PROCS.gen" ] && [ -n "${FAKE_LOG_LINE:-}" ] && echo "$FAKE_LOG_LINE"
+  if [ -f "$FAKE_PROCS.gen" ] && [ -n "${FAKE_LOG_LINE:-}" ]; then
+    echo "$FAKE_LOG_LINE"
+    # FAKE_LOG_BIG=1: danach rund 200 kB harmlose Zeilen (Treffer steht am Anfang)
+    [ "${FAKE_LOG_BIG:-}" = "1" ] && head -c 200000 /dev/zero | tr '\0' 'x' | fold -w 100
+  fi
   exit 0
 fi
 if [ "$1" = "exec" ]; then
@@ -45,6 +49,7 @@ if [ "$1" = "exec" ]; then
       cat "$FAKE_PROCS"; exit 0 ;;
     "cat "*) cat "${FAKE_VIEW:-$FAKE_TARGET}"; exit 0 ;;
     "nginx -t")
+      if [ -n "${FAKE_SIGNAL:-}" ]; then kill -"$FAKE_SIGNAL" "$PPID"; sleep 1; exit 0; fi
       echo "nginx -t sah: $(shasum -a 256 "${FAKE_VIEW:-$FAKE_TARGET}" | cut -c1-12)" >> "$FAKE_LOG"
       if [ "${FAKE_NGINX_T_FAIL:-}" = "1" ]; then echo "nginx: [emerg] simuliert" >&2; exit 1; fi
       exit 0 ;;
@@ -52,8 +57,10 @@ if [ "$1" = "exec" ]; then
       if [ "${FAKE_RELOAD_FAIL:-}" = "1" ]; then echo "reload simuliert fehlgeschlagen" >&2; exit 1; fi
       # Signal angekommen. Neue Worker nur, wenn nicht FAKE_NO_NEW_WORKERS=1 (Konfiguration nicht übernommen)
       GEN=$(cat "$FAKE_PROCS.gen" 2>/dev/null || echo 0); GEN=$((GEN + 1)); echo "$GEN" > "$FAKE_PROCS.gen"
+      # Ist die Deploy-Sperre in diesem Moment noch gehalten? (Rücknahme muss unter der Sperre laufen)
+      echo "reload gen=$GEN sperre_gehalten=$([ -e "$FAKE_TARGET_DIR/.deploy.lock.held" ] && echo 1 || echo 0)" >> "$FAKE_LOG"
       MASTER=1; [ "${FAKE_MASTER_CHANGE:-}" = "1" ] && MASTER=99
-      if [ "${FAKE_NO_NEW_WORKERS:-}" = "1" ] && [ "$GEN" = "1" ]; then
+      if [ "${FAKE_NO_NEW_WORKERS_ALWAYS:-}" = "1" ] || { [ "${FAKE_NO_NEW_WORKERS:-}" = "1" ] && [ "$GEN" = "1" ]; }; then
         printf 'M %s\nW 10\nW 11\n' "$MASTER" > "$FAKE_PROCS"
       else
         printf 'M %s\nW %s\nW %s\n' "$MASTER" "$((GEN * 100))" "$((GEN * 100 + 1))" > "$FAKE_PROCS"
@@ -66,11 +73,12 @@ FAKE
 cat > "$BIN/flock" <<'FAKE'
 #!/bin/bash
 # Attrappe (macOS hat kein flock): Sperre immer erhalten, außer FAKE_FLOCK_FAIL=1. Wie das echte
-# flock: "-w N DATEI BEFEHL..." legt die Datei an und führt BEFEHL unter der Sperre aus.
+# flock: "-w N DATEI BEFEHL..." legt die Datei an und führt BEFEHL unter der Sperre aus. Die Sperre gilt
+# als gehalten (DATEI.held), solange der aufrufende Lauf (letztes Argument = dessen PID) lebt.
 echo "flock $*" >> "$FAKE_LOG"
 [ "${FAKE_FLOCK_FAIL:-}" = "1" ] && exit 1
 [ "$1" = "-w" ] && shift 2
-if [ "$#" -ge 2 ]; then f="$1"; shift; : >> "$f" || exit 1; exec "$@"; fi
+if [ "$#" -ge 2 ]; then f="$1"; shift; : >> "$f" || exit 1; : > "$f.held"; "$@" & pid="${@: -1}"; while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done; rm -f "$f.held"; exit 0; fi
 exit 0
 FAKE
 REAL_GREP="$(command -v grep)"
@@ -106,7 +114,7 @@ setup() { # -> SRVFILE (Serverdatei, alt), STG (Upload, neu)
 run() { # extra-env... -> Exit-Code; Ausgabe in $WORK/out
   extract "$SRVFILE"
   sed 's#\^/opt/apps/#^/#' "$WORK/orig.sh" > "$WORK/run.sh"
-  env "$@" PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_TARGET="$SRVFILE" FAKE_PROCS="$WORK/procs" NGINX_RELOAD_WAIT_S=2 \
+  env "$@" PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_TARGET="$SRVFILE" FAKE_PROCS="$WORK/procs" FAKE_TARGET_DIR="$(dirname "$SRVFILE")" NGINX_RELOAD_WAIT_S=2 \
     IN_STAGE_FILE="$STG" IN_EXPECT_SHA="${EXPECT:-$(hash_of "$STG")}" bash "$WORK/run.sh" > "$WORK/out" 2>&1
 }
 nbak() { find "$WORK/srv" -name 'nginx.conf.bak-*' | wc -l | tr -d ' '; }
@@ -265,6 +273,27 @@ for bad in /etc/passwd /opt/apps/x/../../etc/passwd /opt/apps/x/./nginx.conf /op
   extract "$bad"
   env PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_TARGET="$SRVFILE" IN_STAGE_FILE="$STG" IN_EXPECT_SHA="$(hash_of "$STG")" bash "$WORK/orig.sh" > "$WORK/out" 2>&1; RC=$?
   if [ "$RC" -ne 0 ] && grep -q 'nginx-server-path' "$WORK/out"; then ok "abgelehnt: $bad"; else fail "nicht abgelehnt: $bad"; fi
+done
+
+echo "== Protokoll groß (rund 200 kB), Treffer am Anfang: darf nicht grün werden (SIGPIPE unter pipefail)"
+setup; run FAKE_LOG_LINE='2026/11/30 10:00:00 [emerg] 7#7: bind() failed' FAKE_LOG_BIG=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "großes Protokoll mit [emerg] am Anfang: rot"; else fail "großes Protokoll mit [emerg] am Anfang: GRÜN"; fi
+expect "großes Protokoll: Serverdatei wieder die alte" "$OLD" "$(flat "$SRVFILE")"
+
+echo "== Rücknahme braucht denselben Nachweis, unter gehaltener Sperre"
+setup; run FAKE_NO_NEW_WORKERS=1; RC=$?
+if [ "$RC" -ne 0 ] && grep -q 'Rücknahme: alte Fassung übernommen (belegt)' "$WORK/out"; then ok "Rücknahme belegt gemeldet"; else fail "Rücknahme-Beleg fehlt: $(tr '\n' '|' < "$WORK/out" | cut -c1-300)"; fi
+expect "Rücknahme: beide reloads unter gehaltener Sperre" "2" "$(grep -c 'sperre_gehalten=1' "$WORK/fake.log")"
+expect "Rücknahme: kein reload ohne Sperre" "0" "$(grep -c 'sperre_gehalten=0' "$WORK/fake.log")"
+setup; run FAKE_NO_NEW_WORKERS_ALWAYS=1; RC=$?
+if [ "$RC" -ne 0 ] && grep -q '::error::Rücknahme nicht belegt' "$WORK/out"; then ok "Rücknahme ohne Übernahme: laut rot"; else fail "Rücknahme ohne Übernahme nicht laut: $(tr '\n' '|' < "$WORK/out" | cut -c1-300)"; fi
+expect "Rücknahme ohne Übernahme: Datei trotzdem zurückgeschrieben" "$OLD" "$(flat "$SRVFILE")"
+
+echo "== Signalabbruch nach dem Schreiben: Rücknahme, Exit ungleich 0"
+for sig in TERM HUP INT; do
+  setup; run FAKE_SIGNAL=$sig; RC=$?
+  if [ "$RC" -ne 0 ]; then ok "$sig nach dem Schreiben: Exit ungleich 0"; else fail "$sig: Exit 0"; fi
+  expect "$sig: Serverdatei wieder die alte" "$OLD" "$(flat "$SRVFILE")"
 done
 
 echo

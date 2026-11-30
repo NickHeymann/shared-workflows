@@ -158,21 +158,29 @@ jobs:
             }
             on_exit() {
               local rc=$?
+              # Während der Rücknahme keine weiteren Signale: sie läuft zu Ende (SIGKILL bleibt unabwendbar)
+              trap '' TERM HUP INT
               if [ "$WROTE" = "1" ] && [ "$DONE" != "1" ]; then
                 echo "::error::Abbruch nach dem Schreiben, die Serverdatei wird aus der Sicherung wiederhergestellt."
                 restore
                 if [ "$RELOADED" = "1" ]; then
-                  # Das Signal ging schon raus: nginx läuft evtl. mit der verworfenen Fassung. Alte Fassung neu laden.
-                  if docker exec "$CONTAINER" nginx -t && docker exec "$CONTAINER" nginx -s reload; then
-                    echo "nginx nach der Rücknahme mit der alten Fassung neu geladen."
+                  # Das Signal ging schon raus: nginx läuft evtl. mit der verworfenen Fassung. Alte Fassung neu
+                  # laden und wie im Vorwärtsweg belegen, noch unter der gehaltenen Sperre (sie endet erst mit dem Skript).
+                  if docker exec "$CONTAINER" nginx -t && reload_checked "Rücknahme"; then
+                    echo "Rücknahme: alte Fassung übernommen (belegt)."
                   else
-                    echo "::error::Nach der Rücknahme ließ sich nginx nicht neu laden. Container $CONTAINER prüfen."
+                    echo "::error::Rücknahme nicht belegt: ob nginx in $CONTAINER die alte Fassung läuft, ist ungeklärt. Container prüfen, Sicherung liegt unter $BAK."
+                    [ "$rc" -ne 0 ] || rc=1
                   fi
                 fi
               fi
               exit "$rc"
             }
             trap on_exit EXIT
+            # Abbruch von außen (Verbindung weg, Abbruch durch GitHub): ebenfalls über on_exit zurücknehmen
+            trap 'exit 143' TERM
+            trap 'exit 129' HUP
+            trap 'exit 130' INT
 
             # Prozesse im Container: je Zeile "M <pid>" (Master) oder "W <pid>" (Worker, ohne auslaufende)
             nginx_procs() {
@@ -186,9 +194,48 @@ jobs:
               w=$(printf '%s\n' "$st" | sed -n 's/^W //p')
               [ "$m" = "$2" ] && [ -n "$w" ] || return 1
               for p in $w; do
-                if printf '%s\n' "$1" | grep -qxF "$p"; then ok_w=0; fi
+                if grep -qxF "$p" <<< "$1"; then ok_w=0; fi
               done
               [ "$ok_w" = "1" ]
+            }
+            # Reload senden und belegen (Vorwärtsweg und Rücknahme): Zustand vorher, Signal, Master gleich mit
+            # ausschließlich neuen Workern, kein [emerg]/[alert]/[crit] im Protokoll seit dem Signal.
+            reload_checked() { # bezeichnung
+              local what="$1" procs master workers since waited=0 log_out
+              procs=$(nginx_procs) || procs=""
+              master=$(printf '%s\n' "$procs" | sed -n 's/^M //p')
+              workers=$(printf '%s\n' "$procs" | sed -n 's/^W //p')
+              if [ -z "$master" ] || [ "$(printf '%s\n' "$master" | wc -l | tr -d ' ')" != "1" ] || [ -z "$workers" ]; then
+                echo "::error::$what: im Container $CONTAINER ist kein eindeutiger nginx-Master mit Workern lesbar. Nicht belegbar, nichts gesendet."
+                return 1
+              fi
+              since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+              RELOADED=1
+              if ! docker exec "$CONTAINER" nginx -s reload; then
+                echo "::error::$what: nginx -s reload ist fehlgeschlagen."
+                return 1
+              fi
+              # Das Signal ist noch kein Erfolg: warten, bis der Master (gleiche PID) mit ausschließlich neuen Workern läuft
+              until reload_applied "$workers" "$master"; do
+                waited=$((waited + 1))
+                if [ "$waited" -gt "$RELOAD_WAIT" ]; then
+                  echo "::error::$what: binnen ${RELOAD_WAIT}s kein Master $master mit ausschließlich neuen Workern in $CONTAINER, die Konfiguration wurde nicht übernommen."
+                  return 1
+                fi
+                sleep 1
+              done
+              if ! log_out=$(docker logs --since "$since" "$CONTAINER" 2>&1); then
+                echo "::error::$what: das Protokoll von $CONTAINER seit dem Reload ist nicht lesbar, nicht belegbar."
+                return 1
+              fi
+              # Ohne Pipe prüfen: grep -q in einer Pipe beendet den Schreiber früh (SIGPIPE, Status 141 unter pipefail)
+              if grep -qE '\[(emerg|alert|crit)\]' <<< "$log_out"; then
+                echo "::error::$what: das Protokoll von $CONTAINER seit dem Reload enthält [emerg], [alert] oder [crit]."
+                grep -E '\[(emerg|alert|crit)\]' <<< "$log_out" | tail -n 5 || true
+                return 1
+              fi
+              REPORT_MASTER="$master"
+              return 0
             }
 
             # Eingaben prüfen
@@ -331,41 +378,12 @@ jobs:
               echo "::error::nginx -t lehnt die neue Konfiguration ab. Rückrollen."
               exit 1
             fi
-            # Zustand vor dem Reload festhalten (ohne lesbaren Master kein Beleg möglich: nichts senden)
-            PROCS_BEFORE=$(nginx_procs) || PROCS_BEFORE=""
-            MASTER_BEFORE=$(printf '%s\n' "$PROCS_BEFORE" | sed -n 's/^M //p')
-            WORKERS_BEFORE=$(printf '%s\n' "$PROCS_BEFORE" | sed -n 's/^W //p')
-            if [ -z "$MASTER_BEFORE" ] || [ "$(printf '%s\n' "$MASTER_BEFORE" | wc -l | tr -d ' ')" != "1" ] || [ -z "$WORKERS_BEFORE" ]; then
-              echo "::error::Im Container $CONTAINER ist kein eindeutiger nginx-Master mit Workern lesbar. Reload nicht belegbar, nichts gesendet. Rückrollen."
-              exit 1
-            fi
-            SINCE=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
-            RELOADED=1
-            if ! docker exec "$CONTAINER" nginx -s reload; then
-              echo "::error::nginx -s reload ist fehlgeschlagen. Rückrollen."
-              exit 1
-            fi
-            # Das Signal ist noch kein Erfolg: warten, bis Master (gleiche PID) mit ausschließlich neuen Workern läuft
-            waited=0
-            until reload_applied "$WORKERS_BEFORE" "$MASTER_BEFORE"; do
-              waited=$((waited + 1))
-              if [ "$waited" -gt "$RELOAD_WAIT" ]; then
-                echo "::error::Nach dem Reload binnen ${RELOAD_WAIT}s kein Master $MASTER_BEFORE mit ausschließlich neuen Workern in $CONTAINER: die neue Konfiguration wurde nicht übernommen. Rückrollen."
-                exit 1
-              fi
-              sleep 1
-            done
-            if ! LOG_OUT=$(docker logs --since "$SINCE" "$CONTAINER" 2>&1); then
-              echo "::error::Das Protokoll von $CONTAINER seit dem Reload ist nicht lesbar, Reload nicht belegbar. Rückrollen."
-              exit 1
-            fi
-            if printf '%s\n' "$LOG_OUT" | grep -qE '\[(emerg|alert|crit)\]'; then
-              echo "::error::Das Protokoll von $CONTAINER seit dem Reload enthält [emerg], [alert] oder [crit]. Rückrollen."
-              printf '%s\n' "$LOG_OUT" | grep -E '\[(emerg|alert|crit)\]' | tail -n 5
+            if ! reload_checked "Reload"; then
+              echo "::error::Die neue Konfiguration ist nicht belegt übernommen. Rückrollen."
               exit 1
             fi
             DONE=1
-            echo "nginx-Konfiguration $TARGET eingespielt, nginx -t ok, nginx neu geladen (Master $MASTER_BEFORE unverändert, neue Worker, kein [emerg]/[alert]/[crit] im Protokoll). Sicherung: $BAK"
+            echo "nginx-Konfiguration $TARGET eingespielt, nginx -t ok, nginx neu geladen (Master $REPORT_MASTER unverändert, neue Worker, kein [emerg]/[alert]/[crit] im Protokoll). Sicherung: $BAK"
 
       - name: Staging am Server entfernen
         if: always() && steps.src.outputs.dir != ''
