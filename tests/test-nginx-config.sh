@@ -60,7 +60,10 @@ if [ "$1" = "exec" ]; then
       # Ist die Deploy-Sperre in diesem Moment noch gehalten? (Rücknahme muss unter der Sperre laufen)
       echo "reload gen=$GEN sperre_gehalten=$([ -e "$FAKE_TARGET_DIR/.deploy.lock.held" ] && echo 1 || echo 0)" >> "$FAKE_LOG"
       MASTER=1; [ "${FAKE_MASTER_CHANGE:-}" = "1" ] && MASTER=99
-      if [ "${FAKE_NO_NEW_WORKERS_ALWAYS:-}" = "1" ] || { [ "${FAKE_NO_NEW_WORKERS:-}" = "1" ] && [ "$GEN" = "1" ]; }; then
+      if [ "${FAKE_ONLY_MASTER_FIRST:-}" = "1" ] && [ "$GEN" = "1" ]; then
+        # alle neuen Worker gescheitert: nur der Master lebt
+        printf 'M %s\n' "$MASTER" > "$FAKE_PROCS"
+      elif [ "${FAKE_NO_NEW_WORKERS_ALWAYS:-}" = "1" ] || { [ "${FAKE_NO_NEW_WORKERS:-}" = "1" ] && [ "$GEN" = "1" ]; }; then
         printf 'M %s\nW 10\nW 11\n' "$MASTER" > "$FAKE_PROCS"
       else
         printf 'M %s\nW %s\nW %s\n' "$MASTER" "$((GEN * 100))" "$((GEN * 100 + 1))" > "$FAKE_PROCS"
@@ -288,6 +291,14 @@ expect "Rücknahme: kein reload ohne Sperre" "0" "$(grep -c 'sperre_gehalten=0' 
 setup; run FAKE_NO_NEW_WORKERS_ALWAYS=1; RC=$?
 if [ "$RC" -ne 0 ] && grep -q '::error::Rücknahme nicht belegt' "$WORK/out"; then ok "Rücknahme ohne Übernahme: laut rot"; else fail "Rücknahme ohne Übernahme nicht laut: $(tr '\n' '|' < "$WORK/out" | cut -c1-300)"; fi
 expect "Rücknahme ohne Übernahme: Datei trotzdem zurückgeschrieben" "$OLD" "$(flat "$SRVFILE")"
+
+echo "== Rücknahme, wenn nach dem Vorwärts-Reload nur noch der Master lebt (keine Worker)"
+setup; run FAKE_ONLY_MASTER_FIRST=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "Vorwärtsweg ohne Worker: rot"; else fail "Vorwärtsweg ohne Worker nicht rot"; fi
+expect "nur Master: Rücknahme sendet den zweiten reload" "2" "$(grep -c 'nginx -s reload' "$WORK/fake.log")"
+if grep -q 'Rücknahme: alte Fassung übernommen (belegt)' "$WORK/out"; then ok "nur Master: Rücknahme über neue Worker belegt"; else fail "nur Master: Rücknahme nicht belegt: $(tr '\n' '|' < "$WORK/out" | cut -c1-300)"; fi
+expect "nur Master: Serverdatei wieder die alte" "$OLD" "$(flat "$SRVFILE")"
+expect "nur Master: Prozessliste danach mit Workern" "1" "$(grep -c '^W ' "$WORK/procs" | sed 's/^[2-9]/1/')"
 
 echo "== Signalabbruch nach dem Schreiben: Rücknahme, Exit ungleich 0"
 for sig in TERM HUP INT; do

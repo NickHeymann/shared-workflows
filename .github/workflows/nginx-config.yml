@@ -166,7 +166,7 @@ jobs:
                 if [ "$RELOADED" = "1" ]; then
                   # Das Signal ging schon raus: nginx läuft evtl. mit der verworfenen Fassung. Alte Fassung neu
                   # laden und wie im Vorwärtsweg belegen, noch unter der gehaltenen Sperre (sie endet erst mit dem Skript).
-                  if docker exec "$CONTAINER" nginx -t && reload_checked "Rücknahme"; then
+                  if docker exec "$CONTAINER" nginx -t && reload_checked "Rücknahme" 1; then
                     echo "Rücknahme: alte Fassung übernommen (belegt)."
                   else
                     echo "::error::Rücknahme nicht belegt: ob nginx in $CONTAINER die alte Fassung läuft, ist ungeklärt. Container prüfen, Sicherung liegt unter $BAK."
@@ -200,13 +200,15 @@ jobs:
             }
             # Reload senden und belegen (Vorwärtsweg und Rücknahme): Zustand vorher, Signal, Master gleich mit
             # ausschließlich neuen Workern, kein [emerg]/[alert]/[crit] im Protokoll seit dem Signal.
-            reload_checked() { # bezeichnung
-              local what="$1" procs master workers since waited=0 log_out
+            reload_checked() { # bezeichnung [leer-ok]
+              local what="$1" leer_ok="${2:-0}" procs master workers since waited=0 log_out
               procs=$(nginx_procs) || procs=""
               master=$(printf '%s\n' "$procs" | sed -n 's/^M //p')
               workers=$(printf '%s\n' "$procs" | sed -n 's/^W //p')
-              if [ -z "$master" ] || [ "$(printf '%s\n' "$master" | wc -l | tr -d ' ')" != "1" ] || [ -z "$workers" ]; then
-                echo "::error::$what: im Container $CONTAINER ist kein eindeutiger nginx-Master mit Workern lesbar. Nicht belegbar, nichts gesendet."
+              # Vorwärtsweg streng: Master und mindestens ein Worker. Rücknahme (leer-ok=1): ein Master genügt, denn
+              # waren alle neuen Worker gescheitert, ist genau das Reload-Signal der Weg zu Workern mit der alten Fassung.
+              if [ -z "$master" ] || [ "$(printf '%s\n' "$master" | wc -l | tr -d ' ')" != "1" ] || { [ -z "$workers" ] && [ "$leer_ok" != "1" ]; }; then
+                echo "::error::$what: im Container $CONTAINER ist kein eindeutiger nginx-Master (mit Workern) lesbar. Nicht belegbar, nichts gesendet."
                 return 1
               fi
               since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
