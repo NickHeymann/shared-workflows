@@ -633,6 +633,80 @@ if [ "$(id -u)" != 0 ]; then
   chmod 644 "$DOCKER_LOCK_FILE"
 fi
 
+echo "== Sperre auch ohne app-container (Full-Deploy nimmt sie immer)"
+genfull_na() { # main extra pre ziel  (INPUT_APP_CONTAINER leer)
+  INPUT_DEPLOY_PATH="$1" INPUT_APP_CONTAINER="" GITHUB_SHA_VALUE="$SHA_VALUE" INPUT_STATEFUL_SERVICES="redis" INPUT_PRE_DEPLOY_COMMANDS="$3" INPUT_POST_DEPLOY_COMMANDS="" INPUT_EXTRA_DEPLOY_PATHS="$2" \
+    "$EXTRACT" "$WF" full-deploy "Deploy to Hetzner" --key script | nolock | nodockerlock > "$4"
+}
+# a) gehaltene Sperre auf dem Deploy-Pfad: der Lauf scheitert laut, nichts ausgerollt
+conc_setup; genfull_na "$SERVER/app" "" "" "$WORK/na-full.sh"
+( exec 9>"$SERVER/app/.deploy.lock"; PATH="$BIN:$PATH" flock 9; sleep 4 ) &
+PID_H=$!
+sleep 0.5
+shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
+conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+if [ -z "${TEST_NOLOCK:-}" ]; then
+[ "$RC" -ne 0 ] && grep -q 'Deploy-Sperre' "$WORK/na-full.out" && ok "Full ohne app-container: Sperre gehalten -> laute Fehlermeldung, Exit $RC" || fail "Full ohne app-container: Sperre wird nicht beachtet (Exit $RC)"
+expect "Full ohne app-container: ... nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
+fi
+wait "$PID_H" 2>/dev/null
+# b) Erfolg: Exit 0, kein Basis-Vermerk, Sperre danach frei
+conc_setup; rm -f "$SERVER/app/.quick-deploy-basis"; genfull_na "$SERVER/app" "" "" "$WORK/na-full.sh"
+conc_env GHCR_TOKEN=x bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+expect "Full ohne app-container: Exit 0" "0" "$RC"
+expect "Full ohne app-container: kein Basis-Vermerk angelegt" "-" "$(marker "$SERVER/app")"
+( exec 9>"$SERVER/app/.deploy.lock"; PATH="$BIN:$PATH" flock -w 4 9 ); RC=$?
+[ -n "${TEST_NOLOCK:-}" ] || expect "Full ohne app-container: Sperre nach dem Ende frei" "0" "$RC"
+# c) Extra-Pfad gehalten: scheitert laut mit dem Pfad
+conc_setup; mkdir -p "$SERVER/staging"; genfull_na "$SERVER/app" "$SERVER/staging" "" "$WORK/na-full.sh"
+( exec 9>"$SERVER/staging/.deploy.lock"; PATH="$BIN:$PATH" flock 9; sleep 4 ) &
+PID_H=$!
+sleep 0.5
+shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
+conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+if [ -z "${TEST_NOLOCK:-}" ]; then
+[ "$RC" -ne 0 ] && grep -q 'staging/.deploy.lock' "$WORK/na-full.out" && ok "Full ohne app-container: Extra-Pfad gehalten -> laute Fehlermeldung mit Pfad" || fail "Full ohne app-container: Extra-Pfad-Sperre unbeachtet (Exit $RC)"
+fi
+wait "$PID_H" 2>/dev/null
+# d) Freigabe bei Abbruch: wird das Skript mitten im Deploy beendet (TERM, KILL), ist die Sperre binnen Sekunden frei
+for SIG in TERM KILL; do
+  conc_setup; genfull_na "$SERVER/app" "" "sleep 3" "$WORK/na-full.sh"
+  conc_env GHCR_TOKEN=x bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1 &
+  PID_S=$!
+  sleep 1.2
+  ( exec 9>"$SERVER/app/.deploy.lock"; PATH="$BIN:$PATH" flock -w 1 9 ); RC=$?
+  [ -n "${TEST_NOLOCK:-}" ] || expect "Full ohne app-container: mitten im Deploy ist die Sperre gehalten ($SIG-Probe)" "1" "$RC"
+  # PID des Deploy-Skripts selbst (nicht der Hülle): es ist der einzige Prozess mit dieser Skriptdatei
+  PID_SCRIPT=$(pgrep -f "bash $WORK/na-full.sh" | head -n 1)
+  [ -n "$PID_SCRIPT" ] || fail "Skript-PID nicht gefunden"
+  kill -"$SIG" "$PID_SCRIPT" 2>/dev/null; wait "$PID_S" 2>/dev/null
+  ( exec 9>"$SERVER/app/.deploy.lock"; PATH="$BIN:$PATH" flock -w 5 9 ); RC=$?
+  [ -n "${TEST_NOLOCK:-}" ] || expect "Full ohne app-container: nach $SIG ist die Sperre frei (Hilfsprozess endet mit dem Skript)" "0" "$RC"
+done
+
+# e) gleicher Pfad in zwei Schreibweisen (Hauptpfad mit Schrägstrich, Extra-Pfad ohne): genau eine Sperre, kein Warten
+for MAINP in "app/" "app//" "app/."; do
+  conc_setup; genfull_na "$SERVER/$MAINP" "$SERVER/app" "" "$WORK/na-full.sh"
+  shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
+  conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+  expect "Hauptpfad '$MAINP' plus gleicher Extra-Pfad: Exit 0 (keine Selbstblockade)" "0" "$RC"
+  expect "Hauptpfad '$MAINP' plus gleicher Extra-Pfad: keine Sperrmeldung" "0" "$(grep -c 'Deploy-Sperre' "$WORK/na-full.out")"
+done
+# f) leerer deploy-path: ausdrücklich abgelehnt, nichts ausgerollt
+conc_setup; genfull_na "" "" "" "$WORK/na-full.sh"
+conc_env GHCR_TOKEN=x bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+[ "$RC" -ne 0 ] && grep -q '::error::deploy-path ist leer' "$WORK/na-full.out" && ok "leerer deploy-path -> laute Ablehnung, Exit $RC" || fail "leerer deploy-path nicht abgelehnt (Exit $RC)"
+expect "leerer deploy-path: nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
+# g) Sperrdatei nicht anlegbar (Rechte): eigene Meldung statt "anderer Deploy läuft noch" (als root nicht prüfbar)
+if [ "$(id -u)" != 0 ]; then
+  conc_setup; mkdir -p "$SERVER/ro"; chmod 555 "$SERVER/ro"; genfull_na "$SERVER/ro" "" "" "$WORK/na-full.sh"
+  shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
+  conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+  [ "$RC" -ne 0 ] && grep -q 'kann nicht angelegt werden' "$WORK/na-full.out" && ! grep -q 'anderer Deploy' "$WORK/na-full.out" && ok "Sperrdatei nicht anlegbar -> Meldung nennt die Rechte, nicht einen anderen Deploy" || fail "Sperrdatei nicht anlegbar: falsche Meldung (Exit $RC)"
+  expect "Sperrdatei nicht anlegbar: nichts ausgerollt" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
+  chmod 755 "$SERVER/ro"
+fi
+
 echo "== Build-Label"
 BUILD_LABEL=$(ruby -ryaml -e 'wf=YAML.load_file(ARGV[0]); s=wf["jobs"]["full-deploy"]["steps"].find{|x| x["name"]=="Build and push Docker image"}; puts s["with"]["labels"]' "$WF")
 expect "Build setzt das Revision-Label" "org.opencontainers.image.revision=\${{ github.sha }}" "$(printf '%s' "$BUILD_LABEL" | head -n 1)"
