@@ -30,9 +30,19 @@ if [ "$1" = "inspect" ]; then
   if [ "${FAKE_DOWN:-}" = "1" ]; then echo false; else echo true; fi
   exit 0
 fi
+if [ "$1" = "logs" ]; then
+  # Protokoll des Containers seit dem Reload: nur FAKE_LOG_LINE (falls gesetzt), und nur wenn schon neu geladen wurde
+  [ "${FAKE_LOGS_FAIL:-}" = "1" ] && exit 1
+  [ -f "$FAKE_PROCS.gen" ] && [ -n "${FAKE_LOG_LINE:-}" ] && echo "$FAKE_LOG_LINE"
+  exit 0
+fi
 if [ "$1" = "exec" ]; then
   shift 2
   case "$*" in
+    "sh -c "*)
+      # Prozessliste des Containers (Master/Worker), wie das /proc-Skript sie ausgibt
+      [ "${FAKE_PROCS_FAIL:-}" = "1" ] && exit 1
+      cat "$FAKE_PROCS"; exit 0 ;;
     "cat "*) cat "${FAKE_VIEW:-$FAKE_TARGET}"; exit 0 ;;
     "nginx -t")
       echo "nginx -t sah: $(shasum -a 256 "${FAKE_VIEW:-$FAKE_TARGET}" | cut -c1-12)" >> "$FAKE_LOG"
@@ -40,6 +50,14 @@ if [ "$1" = "exec" ]; then
       exit 0 ;;
     "nginx -s reload")
       if [ "${FAKE_RELOAD_FAIL:-}" = "1" ]; then echo "reload simuliert fehlgeschlagen" >&2; exit 1; fi
+      # Signal angekommen. Neue Worker nur, wenn nicht FAKE_NO_NEW_WORKERS=1 (Konfiguration nicht übernommen)
+      GEN=$(cat "$FAKE_PROCS.gen" 2>/dev/null || echo 0); GEN=$((GEN + 1)); echo "$GEN" > "$FAKE_PROCS.gen"
+      MASTER=1; [ "${FAKE_MASTER_CHANGE:-}" = "1" ] && MASTER=99
+      if [ "${FAKE_NO_NEW_WORKERS:-}" = "1" ] && [ "$GEN" = "1" ]; then
+        printf 'M %s\nW 10\nW 11\n' "$MASTER" > "$FAKE_PROCS"
+      else
+        printf 'M %s\nW %s\nW %s\n' "$MASTER" "$((GEN * 100))" "$((GEN * 100 + 1))" > "$FAKE_PROCS"
+      fi
       exit 0 ;;
   esac
 fi
@@ -47,9 +65,12 @@ exit 0
 FAKE
 cat > "$BIN/flock" <<'FAKE'
 #!/bin/bash
-# Attrappe (macOS hat kein flock): Sperre immer erhalten, außer FAKE_FLOCK_FAIL=1
+# Attrappe (macOS hat kein flock): Sperre immer erhalten, außer FAKE_FLOCK_FAIL=1. Wie das echte
+# flock: "-w N DATEI BEFEHL..." legt die Datei an und führt BEFEHL unter der Sperre aus.
 echo "flock $*" >> "$FAKE_LOG"
 [ "${FAKE_FLOCK_FAIL:-}" = "1" ] && exit 1
+[ "$1" = "-w" ] && shift 2
+if [ "$#" -ge 2 ]; then f="$1"; shift; : >> "$f" || exit 1; exec "$@"; fi
 exit 0
 FAKE
 REAL_GREP="$(command -v grep)"
@@ -70,7 +91,7 @@ flat() { tr '\n' '|' < "$1"; }
 # Der Schritt prüft den Zielpfad gegen ^/opt/apps/. Für den Lauf unter $WORK wird nur diese Zeichenfolge
 # im extrahierten Skript angepasst; der Test "Pfad außerhalb /opt/apps" läuft mit dem Original.
 extract() {
-  INPUT_NGINX_SERVER_PATH="$1" INPUT_NGINX_CONTAINER="app-nginx" INPUT_NGINX_CONTAINER_PATH="/etc/nginx/nginx.conf" \
+  INPUT_NGINX_SERVER_PATH="$1" INPUT_NGINX_CONTAINER="app-nginx" INPUT_NGINX_CONTAINER_PATH="/etc/nginx/nginx.conf" INPUT_DEPLOY_PATH="${TEST_DEPLOY_PATH:-}" \
     ruby "$HERE/extract-step.rb" "$WF" nginx-config apply --key script > "$WORK/orig.sh"
 }
 
@@ -80,11 +101,12 @@ setup() { # -> SRVFILE (Serverdatei, alt), STG (Upload, neu)
   printf 'events {}\n# alt\n' > "$SRVFILE"; chmod 640 "$SRVFILE"
   printf 'events {}\n# neu\n' > "$STG"
   : > "$WORK/fake.log"
+  printf 'M 1\nW 10\nW 11\n' > "$WORK/procs"; rm -f "$WORK/procs.gen"
 }
 run() { # extra-env... -> Exit-Code; Ausgabe in $WORK/out
   extract "$SRVFILE"
   sed 's#\^/opt/apps/#^/#' "$WORK/orig.sh" > "$WORK/run.sh"
-  env "$@" PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_TARGET="$SRVFILE" \
+  env "$@" PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" FAKE_TARGET="$SRVFILE" FAKE_PROCS="$WORK/procs" NGINX_RELOAD_WAIT_S=2 \
     IN_STAGE_FILE="$STG" IN_EXPECT_SHA="${EXPECT:-$(hash_of "$STG")}" bash "$WORK/run.sh" > "$WORK/out" 2>&1
 }
 nbak() { find "$WORK/srv" -name 'nginx.conf.bak-*' | wc -l | tr -d ' '; }
@@ -180,6 +202,47 @@ if [ "$RC" -ne 0 ]; then ok "Lauf rot"; else fail "Lauf nicht rot"; fi
 expect "Serverdatei unverändert" "$OLD" "$(flat "$SRVFILE")"
 setup
 run; expect "Sperre wird je Lauf genommen" "1" "$(grep -c '^flock' "$WORK/fake.log")"
+echo "== Sperre: dieselbe Datei wie der Deploy (<deploy-path>/.deploy.lock), nicht /tmp"
+setup; run; RC=$?
+expect "Exit 0" "0" "$RC"
+expect "flock auf <Ordner der Serverdatei>/.deploy.lock mit Frist 300" "1" "$(grep -c -F "flock -w 300 $WORK/srv/.deploy.lock " "$WORK/fake.log")"
+expect "keine eigene Sperre unter /tmp/nginx-config" "0" "$(grep -c 'nginx-config\..*\.lock' "$WORK/fake.log")"
+setup; run FAKE_FLOCK_FAIL=1; RC=$?
+if [ "$RC" -ne 0 ] && grep -q "Deploy-Sperre $WORK/srv/.deploy.lock nach 300 Sekunden nicht erhalten" "$WORK/out"; then ok "klare Fehlermeldung mit Datei und Frist"; else fail "Fehlermeldung zur Deploy-Sperre fehlt: $(tr '\n' '|' < "$WORK/out" | cut -c1-200)"; fi
+expect "keine Sicherung bei fehlender Sperre" "0" "$(nbak)"
+setup; mkdir -p "$WORK/tief"; TEST_DEPLOY_PATH="$WORK/tief" run; RC=$?
+if [ "$RC" -ne 0 ] && grep -q 'nginx-server-path liegt nicht unter deploy-path' "$WORK/out"; then ok "deploy-path, unter dem die Datei nicht liegt: abgelehnt"; else fail "fremder deploy-path nicht abgelehnt"; fi
+expect "unverändert bei fremdem deploy-path" "$OLD" "$(flat "$SRVFILE")"
+setup; TEST_DEPLOY_PATH="$WORK" run; RC=$?
+expect "expliziter deploy-path oberhalb der Datei: Exit 0" "0" "$RC"
+expect "Sperre auf expliziten deploy-path" "1" "$(grep -c -F "flock -w 300 $WORK/.deploy.lock " "$WORK/fake.log")"
+
+echo "== reload: Beleg, dass die neue Konfiguration übernommen wurde"
+setup; run; RC=$?
+expect "Erfolg: Exit 0" "0" "$RC"
+expect "Erfolg: reload genau einmal" "1" "$(grep -c 'nginx -s reload' "$WORK/fake.log")"
+if grep -q 'neue Worker' "$WORK/out"; then ok "Erfolg meldet den Beleg (neue Worker)"; else fail "Beleg fehlt in der Ausgabe"; fi
+setup; run FAKE_NO_NEW_WORKERS=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "Signal gesendet, aber keine neuen Worker: rot"; else fail "ohne neue Worker nicht rot"; fi
+expect "ohne neue Worker: Serverdatei wieder die alte" "$OLD" "$(flat "$SRVFILE")"
+expect "ohne neue Worker: erneuter reload nach der Rücknahme" "2" "$(grep -c 'nginx -s reload' "$WORK/fake.log")"
+setup; run FAKE_MASTER_CHANGE=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "Master-PID wechselt: rot"; else fail "Master-PID-Wechsel nicht rot"; fi
+expect "Master-Wechsel: Serverdatei wieder die alte" "$OLD" "$(flat "$SRVFILE")"
+setup; run FAKE_LOG_LINE='2026/11/30 10:00:00 [emerg] 7#7: bind() to 0.0.0.0:80 failed'; RC=$?
+if [ "$RC" -ne 0 ]; then ok "[emerg] im Log seit dem Reload: rot"; else fail "[emerg] im Log nicht rot"; fi
+expect "[emerg]: Serverdatei wieder die alte" "$OLD" "$(flat "$SRVFILE")"
+setup; run FAKE_LOG_LINE='2026/11/30 10:00:00 [alert] 7#7: worker process exited on signal 11'; RC=$?
+if [ "$RC" -ne 0 ]; then ok "[alert] im Log seit dem Reload: rot"; else fail "[alert] im Log nicht rot"; fi
+setup; run FAKE_LOG_LINE='2026/11/30 10:00:00 [warn] 7#7: conflicting server name'; RC=$?
+expect "[warn] im Log ist kein Fehler" "0" "$RC"
+setup; run FAKE_LOGS_FAIL=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "Protokoll nicht lesbar: rot (fail closed)"; else fail "unlesbares Protokoll nicht rot"; fi
+expect "Protokoll nicht lesbar: Serverdatei wieder die alte" "$OLD" "$(flat "$SRVFILE")"
+setup; run FAKE_PROCS_FAIL=1; RC=$?
+if [ "$RC" -ne 0 ]; then ok "Prozesse nicht lesbar: rot (fail closed)"; else fail "unlesbare Prozesse nicht rot"; fi
+expect "Prozesse nicht lesbar: Serverdatei unverändert" "$OLD" "$(flat "$SRVFILE")"
+expect "Prozesse nicht lesbar: kein reload" "0" "$(grep -c 'nginx -s reload' "$WORK/fake.log")"
 
 echo "== Container läuft nicht: nichts geschrieben"
 setup
