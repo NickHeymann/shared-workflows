@@ -18,7 +18,7 @@ name: nginx-Konfiguration ausrollen (Hetzner)
 # Aufruf (Beispiel):
 #   nginx-config:
 #     needs: deploy
-#     uses: NickHeymann/shared-workflows/.github/workflows/nginx-config.yml@v2.1.0
+#     uses: NickHeymann/shared-workflows/.github/workflows/nginx-config.yml@v2.2.1
 #     with:
 #       nginx-config: nginx.conf
 #       nginx-server-path: /opt/apps/<app>/nginx.conf

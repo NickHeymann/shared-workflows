@@ -10,6 +10,7 @@ trap 'rm -rf "$WORK"' EXIT
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS + 1)); echo "  ok    $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  FEHLT $1"; }
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 G() { git -c user.name=t -c user.email=t@example.invalid "$@"; }
 
 SRC="$WORK/src"; RUN="$WORK/runner"
@@ -22,7 +23,7 @@ C1="$(G -C "$SRC" rev-parse HEAD~1)"; C2="$(G -C "$SRC" rev-parse HEAD)"
 sparse_checkout() {
   cd "$RUN" && { [ -d .git ] || G init -q .; }
   G remote remove origin 2>/dev/null; G remote add origin "$SRC"
-  G config --local core.sparsecheckout true; G config --local extensions.worktreeConfig true
+  G config --local core.sparsecheckout true
   printf 'nginx.conf\n' > .git/info/sparse-checkout
   G fetch -q --no-tags --depth=1 origin "+$1:refs/remotes/origin/main" && G checkout -q --force -B main refs/remotes/origin/main
 }
@@ -32,7 +33,8 @@ voller_checkout() {
   G fetch -q --no-tags --depth=1 origin "+$1:refs/remotes/origin/main" && G checkout -q --force -B main refs/remotes/origin/main
 }
 sparse_checkout "$C1"
-voller_checkout "$C2"
+voller_checkout "$C2" || fail "voller Checkout schlug fehl"
+[ "$(G -C "$RUN" rev-parse HEAD)" = "$C2" ] || fail "HEAD steht nicht auf dem zweiten Commit"
 if [ -f "$RUN/Dockerfile" ]; then
   fail "diese git-Version stellt die Dateien selbst her, Ursache hier nicht nachstellbar (Test belegt nichts)"
 else
@@ -53,5 +55,8 @@ if grep -q 'name: Arbeitsverzeichnis leeren' "$WF" && grep -A3 'name: Arbeitsver
 else
   fail "nginx-config.yml hat den Schritt zum Leeren nicht (mit if: always())"
 fi
+# Der Schritt muss der letzte des Jobs sein (sonst löscht er den Upload-Ordner vor dem Upload)
+LETZTER="$(ruby -ryaml -e 'puts YAML.load_file(ARGV[0])["jobs"]["nginx-config"]["steps"].last["name"]' "$WF")"
+case "$LETZTER" in Arbeitsverzeichnis\ leeren*) ok "Leeren ist der letzte Schritt des Jobs";; *) fail "letzter Schritt ist '$LETZTER'";; esac
 echo "bestanden: $PASS, fehlgeschlagen: $FAIL"
 [ "$FAIL" -eq 0 ]
