@@ -257,6 +257,14 @@ Der ältere Weg `server-config-files` mit `nginx-config-container` in `deploy-he
 tauscht die Datei mit neuer Inode aus und braucht einen Neustart des Containers; die beiden Wege nicht
 für dieselbe Datei mischen.
 
+Ab v2.2.1 leert `nginx-config.yml` am Ende (bei jedem Ausgang) das Arbeitsverzeichnis des Runners. Grund: Der Runner ist
+nicht flüchtig, und der Sparse-Checkout dieses Workflows (nur die nginx-Datei) blieb als `core.sparsecheckout=true`
+zurück. Der nächste `actions/checkout@v4` stellte die übrigen Dateien dann nicht wieder her, der Docker-Build des
+folgenden Deploys scheiterte mit „failed to read dockerfile“. Das fiel nur auf, wenn kein anderer Job desselben Repos
+vorher das Verzeichnis neu anlegte (Testjob mit manuellem Checkout); mit dem Umzug der Tests auf den PC-Runner (T10)
+wurde es sichtbar. Beleg und Test: `tests/test-sparse-checkout-rest.sh`. Repos mit `nginx-config` auf einem älteren Tag
+bekommen den Fehler erst, wenn ihre Tests nicht mehr auf dem Hetzner-Runner laufen: vorher auf v2.2.1 heben.
+
 ## Tooling (on the Mac, ~/.claude/scripts/ci/)
 
 | Script | Purpose |

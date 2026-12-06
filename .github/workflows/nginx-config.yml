@@ -397,3 +397,16 @@ jobs:
           timeout: 30s
           command_timeout: 1m
           script: rm -rf "/tmp/${{ steps.src.outputs.dir }}"
+
+      # Der Runner ist nicht flüchtig und teilt sein Arbeitsverzeichnis mit den anderen Jobs desselben Repos.
+      # Der Sparse-Checkout oben (nur die nginx-Datei) bleibt sonst als core.sparsecheckout=true zurück, und der
+      # nächste actions/checkout@v4 stellt die übrigen Dateien nicht wieder her (er entfernt extensions.worktreeConfig,
+      # damit gilt das Sparse-Muster weiter): der Docker-Build des folgenden Deploys fände keine Dockerfile.
+      # Deshalb leeren wir das Verzeichnis am Ende, bei jedem Ausgang. Der nächste Checkout klont dann frisch.
+      - name: Arbeitsverzeichnis leeren (Sparse-Checkout nicht stehen lassen)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}"
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
