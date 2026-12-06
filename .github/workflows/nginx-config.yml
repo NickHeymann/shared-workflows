@@ -408,5 +408,5 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd "${GITHUB_WORKSPACE}"
+          cd "${GITHUB_WORKSPACE:?}"
           find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +

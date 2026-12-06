@@ -262,7 +262,7 @@ nicht flüchtig, und der Sparse-Checkout dieses Workflows (nur die nginx-Datei) 
 zurück. Der nächste `actions/checkout@v4` stellte die übrigen Dateien dann nicht wieder her, der Docker-Build des
 folgenden Deploys scheiterte mit „failed to read dockerfile“. Das fiel nur auf, wenn kein anderer Job desselben Repos
 vorher das Verzeichnis neu anlegte (Testjob mit manuellem Checkout); mit dem Umzug der Tests auf den PC-Runner (T10)
-wurde es sichtbar. Beleg und Test: `tests/test-sparse-checkout-rest.sh`. Repos mit `nginx-config` auf einem älteren Tag
+wurde es sichtbar. Scheitert das Leeren, wird der Lauf rot (nach dem Einspielen, laut). Ein bereits verseuchter Runner heilt sich nicht selbst, weil `nginx-config` am Deploy hängt: einmal das Verzeichnis leeren (im Repo ein Job vor dem Deploy). Beleg und Test: `tests/test-sparse-checkout-rest.sh`. Repos mit `nginx-config` auf einem älteren Tag
 bekommen den Fehler erst, wenn ihre Tests nicht mehr auf dem Hetzner-Runner laufen: vorher auf v2.2.1 heben.
 
 ## Tooling (on the Mac, ~/.claude/scripts/ci/)

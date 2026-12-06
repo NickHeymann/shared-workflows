@@ -34,13 +34,16 @@ voller_checkout() {
 sparse_checkout "$C1"
 voller_checkout "$C2"
 if [ -f "$RUN/Dockerfile" ]; then
-  echo "  Hinweis: diese git-Version stellt die Dateien selbst her, Ursache hier nicht nachstellbar"
+  fail "diese git-Version stellt die Dateien selbst her, Ursache hier nicht nachstellbar (Test belegt nichts)"
 else
   ok "ohne Leeren fehlt die Dockerfile nach dem vollen Checkout (Ursache belegt)"
 fi
 
 # Schritt aus nginx-config.yml: Arbeitsverzeichnis leeren, danach frischer Checkout
-( cd "$RUN" && find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + )
+# Den echten run-Block des Workflows ausführen (nicht eine Abschrift)
+ruby "$HERE/extract-step.rb" "$HERE/../.github/workflows/nginx-config.yml" nginx-config "Arbeitsverzeichnis leeren" > "$WORK/leeren.sh" || fail "Schritt nicht gefunden"
+GITHUB_WORKSPACE="$RUN" bash "$WORK/leeren.sh" || fail "Schritt endet mit Fehler"
+[ -z "$(ls -A "$RUN")" ] && ok "echter Workflow-Schritt leert das Verzeichnis vollständig" || fail "Verzeichnis nicht leer"
 ( cd "$RUN" && G init -q . && G remote add origin "$SRC" && G fetch -q --no-tags --depth=1 origin "+$C2:refs/remotes/origin/main" && G checkout -q --force -B main refs/remotes/origin/main )
 if [ -f "$RUN/Dockerfile" ] && [ -f "$RUN/neu.txt" ]; then ok "nach Leeren und frischem Checkout sind alle Dateien da"; else fail "Dateien fehlen nach dem Leeren"; fi
 
