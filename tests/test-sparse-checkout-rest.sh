@@ -4,6 +4,7 @@
 # Runner-Verzeichnis stehen; der nächste Checkout (gleiche Befehlsfolge wie die Aktion) stellt die übrigen Dateien
 # nicht her. Nach dem Leeren und frischem Checkout sind alle Dateien da. Rein lokal, kein Netz.
 set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d /tmp/sparse-test.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 PASS=0; FAIL=0
@@ -43,7 +44,7 @@ fi
 ( cd "$RUN" && G init -q . && G remote add origin "$SRC" && G fetch -q --no-tags --depth=1 origin "+$C2:refs/remotes/origin/main" && G checkout -q --force -B main refs/remotes/origin/main )
 if [ -f "$RUN/Dockerfile" ] && [ -f "$RUN/neu.txt" ]; then ok "nach Leeren und frischem Checkout sind alle Dateien da"; else fail "Dateien fehlen nach dem Leeren"; fi
 
-WF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../.github/workflows/nginx-config.yml"
+WF="$HERE/../.github/workflows/nginx-config.yml"
 if grep -q 'name: Arbeitsverzeichnis leeren' "$WF" && grep -A3 'name: Arbeitsverzeichnis leeren' "$WF" | grep -q 'if: always()'; then
   ok "nginx-config.yml leert das Verzeichnis bei jedem Ausgang"
 else
