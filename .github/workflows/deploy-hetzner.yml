@@ -44,6 +44,11 @@ on:
         required: false
         type: string
         default: ''
+      public-images-exclude:
+        description: 'Unterordner von public/images (Leerzeichen, Komma oder Zeilenumbruch getrennt, z. B. kathrin), die der Quick-Deploy weder hochlaedt noch ins public-volume kopiert und an denen er Besitzer und Rechte nicht aendert (Ordner gehoert einem eigenen Dienst). Nur Namen aus A-Z a-z 0-9 . _ - (kein .., kein /); ungueltig = Job schlaegt fehl. Es wird nichts geloescht. Leer = bisheriges Verhalten.'
+        required: false
+        type: string
+        default: ''
       opcache-reset-url:
         description: 'Optional URL to reset FPM OPcache after a quick deploy (e.g. https://app.example.com/__deploy/opcache-reset). REQUIRED when the container runs opcache.validate_timestamps=Off, otherwise freshly copied Blade views stay stale in FPM until the next container restart. The app must expose a token-guarded route calling opcache_reset(); pass the token via the DEPLOY_TOKEN secret. If empty, only kill -USR2 is attempted.'
         required: false
@@ -507,13 +512,37 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # public-images-exclude: Namen streng prüfen (ungültig = Job schlägt fehl), bevor am Ziel
+      # irgendetwas passiert. Ausgabe: names (Leerzeichen getrennt) und rsync (--exclude=/name).
+      - name: Check public-images-exclude
+        id: imgex
+        env:
+          IMAGES_EXCLUDE: ${{ inputs.public-images-exclude }}
+        run: |
+          set -e
+          set -f
+          # Zeichenklasse ohne Bereiche (A-Z): Bereiche sind locale-abhängig und ließen z. B. ü durch.
+          names=""
+          rsync_args=""
+          for n in $(printf '%s' "$IMAGES_EXCLUDE" | tr ',\n\r\t' '    '); do
+            case "$n" in
+              *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*|.|*..*)
+                echo "::error::public-images-exclude: ungültiger Name '$n' (erlaubt: A-Z a-z 0-9 . _ -, kein .., kein /). Nichts ausgerollt."
+                exit 1 ;;
+            esac
+            names="$names $n"
+            rsync_args="$rsync_args --exclude=/$n"
+          done
+          echo "names=${names# }" >> "$GITHUB_OUTPUT"
+          echo "rsync=${rsync_args# }" >> "$GITHUB_OUTPUT"
+
       # public/images/ — additive sync (NO --delete: images may also be
       # uploaded via admin/CMS at runtime; we must not wipe those).
       - name: Upload public images
         if: steps.has-images.outputs.exists == 'true'
         uses: burnett01/rsync-deployments@7.0.1
         with:
-          switches: -az
+          switches: -az ${{ steps.imgex.outputs.rsync }}
           path: public/images/
           remote_path: ${{ env.STAGING_DIR }}/public/images/
           remote_host: 46.224.6.69
@@ -526,6 +555,7 @@ jobs:
           OPCACHE_RESET_URL: ${{ inputs.opcache-reset-url }}
           DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
           HAS_IMAGES: ${{ steps.has-images.outputs.exists }}
+          IMAGES_EXCLUDE: ${{ steps.imgex.outputs.names }}
           EXPECTED_BASE: ${{ needs.detect-changes.outputs.base }}
         with:
           host: 46.224.6.69
@@ -533,7 +563,7 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           # OPCACHE_RESET_URL + DEPLOY_TOKEN via envs (NOT interpolated into the
           # script string) so the token never lands in the command line / logs.
-          envs: OPCACHE_RESET_URL,DEPLOY_TOKEN,HAS_IMAGES,EXPECTED_BASE
+          envs: OPCACHE_RESET_URL,DEPLOY_TOKEN,HAS_IMAGES,IMAGES_EXCLUDE,EXPECTED_BASE
           timeout: 30s
           command_timeout: 5m
           script: |
@@ -541,6 +571,19 @@ jobs:
             CONTAINER="${{ inputs.app-container }}"
             VOLUME="${{ inputs.public-volume-path }}"
             BASIS_FILE="${{ inputs.deploy-path }}/.quick-deploy-basis"
+
+            # public-images-exclude: Namen am Ziel erneut prüfen, BEVOR etwas verändert wird;
+            # IMG_PRUNE ist der find-Ausdruck, der die Ordner beim chown/chmod auslässt.
+            set -f
+            IMG_PRUNE=()
+            for x in $IMAGES_EXCLUDE; do
+              case "$x" in
+                *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]*|.|*..*) echo "::error::public-images-exclude: ungültiger Name '$x'. Nichts ausgerollt."; exit 1 ;;
+              esac
+              if [ ${#IMG_PRUNE[@]} -gt 0 ]; then IMG_PRUNE+=( -o ); fi
+              IMG_PRUNE+=( -path "$VOLUME/images/$x" )
+            done
+            set +f
 
             # Sperre je Pfad (flock auf <pfad>/.deploy.lock, util-linux): der gesamte schreibende
             # Teil läuft nie parallel zu einem anderen Quick- oder Full-Deploy desselben Pfads,
@@ -630,10 +673,22 @@ jobs:
               # a full Docker rebuild. www-data inside the container is uid 82.
               if [ "$HAS_IMAGES" = "true" ] && [ -d ${{ env.STAGING_DIR }}/public/images ]; then
                 mkdir -p "$VOLUME/images"
-                cp -r ${{ env.STAGING_DIR }}/public/images/. "$VOLUME/images/"
-                chown -R 82:82 "$VOLUME/images"
-                find "$VOLUME/images" -type d -exec chmod 755 {} \;
-                find "$VOLUME/images" -type f -exec chmod 644 {} \;
+                if [ ${#IMG_PRUNE[@]} -eq 0 ]; then
+                  cp -r ${{ env.STAGING_DIR }}/public/images/. "$VOLUME/images/"
+                  chown -R 82:82 "$VOLUME/images"
+                  find "$VOLUME/images" -type d -exec chmod 755 {} \;
+                  find "$VOLUME/images" -type f -exec chmod 644 {} \;
+                else
+                  # public-images-exclude: Ordner nicht kopieren (im Staging entfernen, eigener
+                  # Lauf-Ordner), Besitzer und Rechte per -prune auslassen; nichts wird gelöscht.
+                  set -f
+                  for x in $IMAGES_EXCLUDE; do rm -rf "${{ env.STAGING_DIR }}/public/images/$x"; done
+                  set +f
+                  cp -r ${{ env.STAGING_DIR }}/public/images/. "$VOLUME/images/"
+                  find "$VOLUME/images" \( "${IMG_PRUNE[@]}" \) -prune -o -exec chown -h 82:82 {} +
+                  find "$VOLUME/images" \( "${IMG_PRUNE[@]}" \) -prune -o -type d -exec chmod 755 {} +
+                  find "$VOLUME/images" \( "${IMG_PRUNE[@]}" \) -prune -o -type f -exec chmod 644 {} +
+                fi
               fi
             fi
             docker exec "$CONTAINER" php artisan view:clear
