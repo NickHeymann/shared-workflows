@@ -210,6 +210,95 @@ expect "public/images fehlt -> exists=false (kein rsync-Abbruch)" "exists=false"
 UPLOAD_IF=$(ruby -ryaml -e 'wf=YAML.load_file(ARGV[0]); s=wf["jobs"]["quick-deploy"]["steps"].find{|x| x["name"]=="Upload public images"}; puts s && s["if"]' "$WF")
 expect "Upload public images ist an has-images gebunden" "steps.has-images.outputs.exists == 'true'" "$UPLOAD_IF"
 
+echo "== public-images-exclude (Eingabeprüfung, rsync-Ausschluss, Kopie und chown/chmod am Ziel)"
+# Schritt "Check public-images-exclude" (läuft auf dem Runner): Namen prüfen, Ausgaben bauen
+iex_check() { # eingabe -> "exitcode|names|rsync"
+  local out="$WORK/iex-out" rc
+  : > "$out"
+  ruby "$HERE/extract-step.rb" "$WF" quick-deploy imgex > "$WORK/iex-check.sh" || { echo "EXTRAKTIONSFEHLER"; return; }
+  (cd "$WORK" && GITHUB_OUTPUT="$out" IMAGES_EXCLUDE="$1" bash -e "$WORK/iex-check.sh" > "$WORK/iex-check.log" 2>&1); rc=$?
+  echo "$rc|$(sed -n 's/^names=//p' "$out")|$(sed -n 's/^rsync=//p' "$out")"
+}
+expect "leer -> kein Ausschluss (heutiges Verhalten)" "0||" "$(iex_check '')"
+expect "leer, nur Trennzeichen -> kein Ausschluss" "0||" "$(iex_check $' ,\n ')"
+expect "kathrin -> Name und rsync-Ausschluss an der Wurzel" "0|kathrin|--exclude=/kathrin" "$(iex_check 'kathrin')"
+expect "Komma, Leerzeichen und Zeilenumbruch trennen" "0|kathrin a.b c_d-e|--exclude=/kathrin --exclude=/a.b --exclude=/c_d-e" "$(iex_check $'kathrin, a.b\nc_d-e')"
+for bad in '..' '../x' 'a/b' '/kathrin' '.' 'a..b' 'k*' 'k?' 'ü' 'a;b' 'a$b' 'a"b' "a'b" 'a`b' '$(x)'; do
+  expect "ungültiger Name '$bad' -> Job schlägt fehl (Exit 1, nichts ausgegeben)" "1||" "$(iex_check "$bad")"
+done
+expect "ein ungültiger Name unter gültigen -> Job schlägt fehl" "1||" "$(iex_check 'kathrin ..')"
+grep -q 'public-images-exclude: ungültiger Name' "$WORK/iex-check.log" && ok "ungültiger Name: klare Fehlermeldung" || fail "ungültiger Name: keine klare Meldung"
+UPLOAD_SW=$(ruby -ryaml -e 'wf=YAML.load_file(ARGV[0]); s=wf["jobs"]["quick-deploy"]["steps"].find{|x| x["name"]=="Upload public images"}; puts s["with"]["switches"]' "$WF")
+expect "Upload-Schritt hängt den Ausschluss an (additiv, kein --delete)" "-az \${{ steps.imgex.outputs.rsync }}" "$UPLOAD_SW"
+IEX_STEP_ORDER=$(ruby -ryaml -e 'n=YAML.load_file(ARGV[0])["jobs"]["quick-deploy"]["steps"].map{|x| x["name"]}; puts(n.index("Check public-images-exclude") < n.index("Upload public images") ? "vor" : "nach")' "$WF")
+expect "Eingabeprüfung läuft vor dem Upload" "vor" "$IEX_STEP_ORDER"
+
+# Server-Skript: die echten Abschnitte (Prüfung am Anfang, Kopieren und chown/chmod) aus dem Apply-Schritt ziehen
+IEX_DIR="$WORK/iex"
+STAGING_DIR_VALUE="$IEX_DIR/staging" INPUT_PUBLIC_VOLUME_PATH="$IEX_DIR/volume" INPUT_APP_CONTAINER=app \
+  ruby "$HERE/extract-step.rb" "$WF" quick-deploy "Apply + clear" --key script > "$WORK/iex-apply.sh" || fail "Apply-Skript nicht extrahierbar"
+awk '/public-images-exclude: Namen am Ziel erneut/{p=1} p{print} p&&/^[ ]*set \+f$/{exit}' "$WORK/iex-apply.sh" > "$WORK/iex-validate.sh"
+awk '/mkdir -p "\$VOLUME\/images"/{p=1} p{print} p&&/chmod 644 \{\} \+/{d=1} p&&d&&/^[ ]*fi$/{exit}' "$WORK/iex-apply.sh" > "$WORK/iex-copy.sh"
+[ -s "$WORK/iex-validate.sh" ] && [ -s "$WORK/iex-copy.sh" ] && ok "Abschnitte (Prüfung, Kopie) im Apply-Skript gefunden" || fail "Abschnitte im Apply-Skript nicht gefunden"
+IEX_BIN="$WORK/iex-bin"; mkdir -p "$IEX_BIN"
+cat > "$IEX_BIN/chown" <<'FAKE'
+#!/bin/bash
+# Attrappe (kein root, kein Zielsystem): protokolliert nur, ändert nichts
+echo "chown $*" >> "$IEX_LOG"
+FAKE
+chmod +x "$IEX_BIN/chown"
+modeof() { perl -e 'printf "%o", (stat $ARGV[0])[2] & 07777' "$1"; }
+iex_setup() {
+  rm -rf "$IEX_DIR"; mkdir -p "$IEX_DIR/home" "$IEX_DIR/tmp" "$IEX_DIR/volume/images/kathrin/sub" "$IEX_DIR/volume/images/andere" \
+    "$IEX_DIR/staging/public/images/kathrin" "$IEX_DIR/staging/public/images/sub" "$IEX_DIR/staging/public/images/andere"
+  echo KEEP > "$IEX_DIR/volume/images/kathrin/kunde.png"; chmod 600 "$IEX_DIR/volume/images/kathrin/kunde.png"
+  echo KEEP2 > "$IEX_DIR/volume/images/kathrin/sub/tief.png"; chmod 600 "$IEX_DIR/volume/images/kathrin/sub/tief.png"
+  chmod 700 "$IEX_DIR/volume/images/kathrin/sub" "$IEX_DIR/volume/images/kathrin"
+  echo ALT > "$IEX_DIR/volume/images/alt.png"; chmod 600 "$IEX_DIR/volume/images/alt.png"
+  echo OVERWRITE > "$IEX_DIR/staging/public/images/kathrin/kunde.png"
+  echo NEU > "$IEX_DIR/staging/public/images/kathrin/neu.png"
+  echo NEU > "$IEX_DIR/staging/public/images/neu.png"
+  echo SUB > "$IEX_DIR/staging/public/images/sub/x.png"
+  echo AND > "$IEX_DIR/staging/public/images/andere/y.png"
+  : > "$IEX_DIR/chown.log"
+}
+iex_run() { # IMAGES_EXCLUDE
+  ( cd "$IEX_DIR" && HOME="$IEX_DIR/home" TMPDIR="$IEX_DIR/tmp" PATH="$IEX_BIN:$PATH" IEX_LOG="$IEX_DIR/chown.log" \
+    IMAGES_EXCLUDE="$1" VOLUME="$IEX_DIR/volume" HAS_IMAGES=true \
+    bash -e -c 'source "$0"; source "$1"' "$WORK/iex-validate.sh" "$WORK/iex-copy.sh" > "$IEX_DIR/run.log" 2>&1 )
+}
+iex_setup; iex_run kathrin; RC=$?
+expect "Ausschluss kathrin: Lauf erfolgreich" "0" "$RC"
+V="$IEX_DIR/volume/images"
+expect "kathrin/kunde.png: Inhalt unverändert (nicht überschrieben)" "KEEP" "$(cat "$V/kathrin/kunde.png")"
+expect "kathrin/kunde.png: Modus unverändert" "600" "$(modeof "$V/kathrin/kunde.png")"
+expect "kathrin/sub/tief.png: Inhalt und Modus unverändert" "KEEP2/600" "$(cat "$V/kathrin/sub/tief.png")/$(modeof "$V/kathrin/sub/tief.png")"
+expect "kathrin und kathrin/sub: Verzeichnismodus unverändert" "700/700" "$(modeof "$V/kathrin")/$(modeof "$V/kathrin/sub")"
+[ ! -e "$V/kathrin/neu.png" ] && ok "neue Datei aus kathrin im Repo wird nicht ins Volume kopiert" || fail "kathrin/neu.png wurde kopiert"
+expect "andere Bilder werden kopiert (neu.png, sub/x.png, andere/y.png)" "NEU SUB AND" "$(cat "$V/neu.png") $(cat "$V/sub/x.png") $(cat "$V/andere/y.png")"
+expect "andere Bilder: Dateien 644, Ordner 755, alte Datei ebenfalls 644" "644 755 644 755 644" "$(modeof "$V/neu.png") $(modeof "$V/sub") $(modeof "$V/sub/x.png") $(modeof "$V/andere") $(modeof "$V/alt.png")"
+expect "images selbst bekommt 755" "755" "$(modeof "$V")"
+grep -q "/images/kathrin" "$IEX_DIR/chown.log" && fail "chown berührt kathrin: $(grep kathrin "$IEX_DIR/chown.log" | head -n 1)" || ok "chown berührt kathrin nie (auch nicht rekursiv)"
+grep -q -- "-R" "$IEX_DIR/chown.log" && fail "chown -R läuft trotz Ausschluss" || ok "kein chown -R bei gesetztem Ausschluss"
+grep -q "chown -h 82:82 .*images/neu.png" "$IEX_DIR/chown.log" && grep -q "chown -h 82:82 .*/images " "$IEX_DIR/chown.log" && ok "chown läuft für images und die übrigen Dateien (uid 82)" || fail "chown für übrige Dateien fehlt: $(cat "$IEX_DIR/chown.log")"
+[ -f "$V/alt.png" ] && ok "nichts gelöscht (alt.png bleibt)" || fail "alt.png fehlt"
+
+iex_setup; iex_run 'kathrin andere'; RC=$?
+expect "zwei Ausschlüsse: Lauf erfolgreich" "0" "$RC"
+[ ! -e "$V/andere/y.png" ] && [ "$(cat "$V/sub/x.png")" = "SUB" ] && ok "zwei Ausschlüsse: andere/ nicht kopiert, sub/ kopiert" || fail "zwei Ausschlüsse greifen nicht"
+grep -qE "/images/(kathrin|andere)" "$IEX_DIR/chown.log" && fail "zwei Ausschlüsse: chown berührt einen ausgeschlossenen Ordner" || ok "zwei Ausschlüsse: chown berührt keinen davon"
+
+iex_setup; iex_run ''; RC=$?
+expect "ohne Ausschluss: Lauf erfolgreich (altes Verhalten)" "0" "$RC"
+expect "ohne Ausschluss: kathrin wird wie bisher kopiert und überschrieben" "OVERWRITE/644" "$(cat "$V/kathrin/kunde.png")/$(modeof "$V/kathrin/kunde.png")"
+grep -q -- "chown -R 82:82 $IEX_DIR/volume/images" "$IEX_DIR/chown.log" && ok "ohne Ausschluss: weiter chown -R 82:82 auf images" || fail "ohne Ausschluss: chown -R fehlt"
+
+for bad in '..' 'a/b' '.' 'k*' 'kathrin ..'; do
+  iex_setup; iex_run "$bad"; RC=$?
+  expect "Ziel prüft erneut: '$bad' -> Abbruch vor jeder Änderung" "1/KEEP/0" "$RC/$(cat "$V/kathrin/kunde.png")/$(grep -c . "$IEX_DIR/chown.log")"
+done
+[ ! -e "$IEX_DIR/volume/images/neu.png" ] && ok "Abbruch: nichts ins Volume kopiert" || fail "Abbruch ohne Wirkung verfehlt"
+
 echo "== Server-Skripte (Basis-Vermerk), echte Skripte gegen Attrappen von docker, curl, timeout"
 BIN="$WORK/bin"; mkdir -p "$BIN"
 cat > "$BIN/docker" <<'FAKE'

@@ -206,6 +206,16 @@ Ziel ist dann tatsächlich der alte); der nächste Push holt die Differenz nach.
 kopiert, wenn es im Repo existiert (master-admin hat keins im Git; ohne Guard brach der
 rsync-Schritt ab).
 
+**`public-images-exclude` (optional, Standard leer = bisheriges Verhalten).** Unterordner von
+`public/images`, die dem Deploy nicht gehören (zum Beispiel `kathrin`, wenn ein eigener Dienst
+`images/kathrin` im public-volume verwaltet). Mehrere Namen mit Leerzeichen, Komma oder
+Zeilenumbruch trennen. Der Quick-Deploy lädt diese Ordner nicht hoch (rsync `--exclude=/<name>`),
+kopiert sie nicht ins Volume (im Staging entfernt) und lässt sie bei `chown 82:82` und
+`chmod 755/644` aus (`find -prune`); gelöscht wird nichts. Erlaubt sind nur Namen aus
+`A-Z a-z 0-9 . _ -` (nicht `.`, kein `..`, kein `/`); ein ungültiger Name lässt den Job vor jeder
+Änderung am Ziel fehlschlagen (Prüfung auf dem Runner und erneut am Ziel). Der Full-Deploy dieses
+Workflows schreibt das public-volume nicht und braucht den Input nicht.
+
 Test (Trockenlauf des Shell-Teils gegen ein Attrappen-Repo, loest keinen Deploy aus):
 `tests/test-quick-deploy.sh` (Voraussetzung: bash, git, ruby). Mit einer älteren Fassung der
 Workflow-Datei als Argument muss er rot werden.
