@@ -60,6 +60,7 @@ cat > "$BIN/ssh" <<'FAKE'
 cat > "$SSH_LOG.stdin"
 env > "$SSH_LOG.env"
 for a in "$@"; do case "$a" in UserKnownHostsFile=*) cp "${a#UserKnownHostsFile=}" "$SSH_LOG.known_hosts" ;; esac; done
+[ -n "${FAKE_SSH_ERR:-}" ] && printf '%s\n' "$FAKE_SSH_ERR" >&2
 exit "${FAKE_SSH_RC:-0}"
 FAKE
 chmod +x "$BIN"/*
@@ -128,8 +129,16 @@ login_suite() {
   done
   run_login GHCR_TOKEN=''; RC=$?
   [ "$RC" -ne 0 ] && [ ! -e "$WORK/ssh.log" ] && ok "leeres Token: rot, kein ssh" || fail "leeres Token nicht abgewiesen"
-  run_login FAKE_SSH_RC=255; RC=$?
-  [ "$RC" -ne 0 ] && ok "ssh-Fehler (255) macht den Schritt rot" || fail "ssh-Fehler bleibt unbemerkt"
+  grep -q '^ARGS: \[-F\] \[/dev/null\]' "$WORK/ssh.log" 2>/dev/null || { run_login; grep -q '^ARGS: \[-F\] \[/dev/null\]' "$WORK/ssh.log" 2>/dev/null; } && ok "ssh -F /dev/null" || fail "ssh ohne -F /dev/null"
+  run_login; expect "Schlüsselvariable nicht in der Umgebung des ssh-Kindes" "0" "$(cnt 'GHCR_KEY=' "$WORK/ssh.log.env")"
+  run_login FAKE_SSH_RC=255 FAKE_SSH_ERR='Host key verification failed.'; RC=$?
+  [ "$RC" -ne 0 ] && grep -q 'Hostschlüssel des Servers stimmt nicht' "$WORK/login.out" && ok "Hostschlüssel falsch: rot mit eigener Meldung" || fail "Hostschlüssel-Fehler ohne eigene Meldung"
+  run_login FAKE_SSH_RC=255 FAKE_SSH_ERR='root@46.224.6.69: Permission denied (publickey).'; RC=$?
+  [ "$RC" -ne 0 ] && grep -q 'lehnt den Schlüssel' "$WORK/login.out" && ok "Login abgelehnt: rot mit eigener Meldung" || fail "Login-Fehler ohne eigene Meldung"
+  run_login FAKE_SSH_RC=255 FAKE_SSH_ERR='ssh: connect to host 46.224.6.69 port 22: Connection timed out'; RC=$?
+  [ "$RC" -ne 0 ] && grep -q 'Keine Verbindung zu 46.224.6.69' "$WORK/login.out" && ok "Verbindung fehlt: rot mit eigener Meldung" || fail "Verbindungsfehler ohne eigene Meldung"
+  run_login FAKE_SSH_RC=1 FAKE_SSH_ERR='Error response from daemon: denied'; RC=$?
+  [ "$RC" -ne 0 ] && grep -q 'Befehl am Server scheiterte (Exit 1)' "$WORK/login.out" && ok "docker login scheitert: rot mit eigener Meldung" || fail "Server-Befehlsfehler ohne eigene Meldung"
 }
 login_suite
 
@@ -343,7 +352,11 @@ mutant 'Frist verbraucht: belegte Sperre macht den Schritt nicht rot' '/Frist vo
 mutant 'xargs entfernt (Pfade roh statt zerlegt)' 's#| xargs -n1)#| cat)#' cleanup
 mutant 'Token in der Befehlszeile (-p statt --password-stdin)' 's#--password-stdin#-p $GHCR_TOKEN#' login
 mutant 'StrictHostKeyChecking=no' 's#StrictHostKeyChecking=yes#StrictHostKeyChecking=no#' login
-mutant 'Token in der Umgebung des ssh-Kindes (env -u entfernt)' 's#env -u GHCR_TOKEN ssh#ssh#' login
+mutant 'Token in der Umgebung des ssh-Kindes (env -u entfernt)' 's#env -u GHCR_TOKEN -u GHCR_KEY ssh#ssh#' login
+mutant 'ssh ohne -F /dev/null' 's#ssh -F /dev/null -i#ssh -i#' login
+mutant 'Schlüsselvariable bleibt im ssh-Kind (env -u GHCR_KEY entfernt)' 's# -u GHCR_KEY##' login
+mutant 'ssh-Fehler ohne Einordnung (Hostschlüssel)' '/Hostschlüssel des Servers stimmt/s#fehler .*#:#' login
+mutant 'ssh-Fehler ohne Einordnung (Verbindung)' '/Keine Verbindung zu/s#fehler .*#:#' login
 mutant 'Benutzername nicht geprüft' '/GHCR_USER" =~/d' login
 mutant 'Ordnername nicht geprüft' '/GHCR_DC#/d' login
 # Mutant am Workflow selbst: GHCR_TOKEN wieder in envs des Deploy-Schritts (die statische Prüfung muss rot werden)

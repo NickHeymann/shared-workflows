@@ -1026,7 +1026,23 @@ jobs:
           printf '%s\n' "$GHCR_KEY" > "$K"
           # Fester Hostschlüssel des Servers (öffentlich, ed25519, Betrieb M1 vom 09.12.2026).
           printf '%s ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEt5Qg1i5qCqksiLDntz6G50op//3Q2VlEFkg0tP5Cwv\n' "$GHCR_HOST" > "$KH"
-          printf '%s' "$GHCR_TOKEN" | env -u GHCR_TOKEN ssh -i "$K" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KH" -o ConnectTimeout=30 root@"$GHCR_HOST" "set -eu; umask 077; [ ! -L '$GHCR_BASIS' ]; mkdir -p '$GHCR_BASIS'; chmod 700 '$GHCR_BASIS'; mkdir -m 700 '$GHCR_DC'; DOCKER_CONFIG='$GHCR_DC' docker login ghcr.io -u '$GHCR_USER' --password-stdin"
+          # -F /dev/null: keine Benutzer- oder Systemkonfiguration des Runner-Images (ProxyCommand, ControlMaster ...).
+          # env -u: weder Token noch Schlüssel stehen in der Umgebung des ssh-Kindes. Die Fehlerausgabe von ssh und docker login
+          # (enthält das Token nie) geht in eine Datei und wird unten eingeordnet.
+          rc=0
+          printf '%s' "$GHCR_TOKEN" | env -u GHCR_TOKEN -u GHCR_KEY ssh -F /dev/null -i "$K" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KH" -o ConnectTimeout=30 root@"$GHCR_HOST" "set -eu; umask 077; [ ! -L '$GHCR_BASIS' ]; mkdir -p '$GHCR_BASIS'; chmod 700 '$GHCR_BASIS'; mkdir -m 700 '$GHCR_DC'; DOCKER_CONFIG='$GHCR_DC' docker login ghcr.io -u '$GHCR_USER' --password-stdin" 2> "$D/ssh-fehler" || rc=$?
+          cat "$D/ssh-fehler" >&2
+          if [ "$rc" -ne 0 ]; then
+            if grep -qE 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED' "$D/ssh-fehler"; then
+              fehler 'Der Hostschlüssel des Servers stimmt nicht mit dem festen Schlüssel überein (kein Login versucht).'
+            elif grep -q 'Permission denied' "$D/ssh-fehler"; then
+              fehler 'Der Server lehnt den Schlüssel SSH_PRIVATE_KEY ab (Login als root abgelehnt).'
+            elif [ "$rc" -eq 255 ]; then
+              fehler "Keine Verbindung zu $GHCR_HOST (ssh Exit 255, Netz oder Port)."
+            else
+              fehler "Der Befehl am Server scheiterte (Exit $rc): Ordner anlegen oder docker login (Token abgelehnt, Registry nicht erreichbar)."
+            fi
+          fi
 
       - name: Deploy to Hetzner
         uses: appleboy/ssh-action@v1.2.5
@@ -1282,6 +1298,48 @@ jobs:
                 exit 1
               fi
             done
+
+            # Frühprüfung der Images (nur lesen, unter den Sperren, vor Basis-Vermerk, Konfigurationsdateien, Pull, Pre-Hook und up):
+            # Alle ghcr.io-Images der Compose-Dateien in deploy-path UND allen Extra-Pfaden (Dienste mit build: ausgenommen, Docker-Hub-Images
+            # werden nicht geprüft) müssen mit der GHCR-Anmeldung dieses Laufs lesbar sein. Sonst endet der Lauf hier mit klarer Meldung,
+            # statt erst nach dem up des Hauptpfads am Pull eines Extra-Pfads zu scheitern. Höchstens 60 s je Image.
+            ghcr_images() { # Compose-Datei im aktuellen Ordner -> ghcr.io-Images der Dienste ohne build:, eines je Zeile
+              local cfg
+              cfg=$(docker compose config </dev/null) || return 1
+              printf '%s\n' "$cfg" | awk '
+                function flush() { if (img != "" && !build && img ~ /^ghcr\.io\//) print img; img = ""; build = 0 }
+                /^[^ ]/ { flush(); insvc = ($0 ~ /^services:/); next }
+                !insvc { next }
+                /^  [^ ]/ { flush(); next }
+                /^    build:/ { build = 1; next }
+                /^    image:/ { sub(/^    image:[ ]*/, ""); gsub(/\042|\047/, ""); img = $0; next }
+                END { flush() }'
+            }
+            early_image_check() {
+              local one all p img
+              if ! one=$(ghcr_images); then
+                echo "::error::Deploy: docker compose config scheitert im deploy-path. Nichts ausgerollt."
+                return 1
+              fi
+              all="$one"
+              while IFS= read -r p; do
+                p=$(echo "$p" | xargs)
+                [ -n "$p" ] || continue
+                if ! one=$(cd "$p" && ghcr_images); then
+                  echo "::error::Deploy: docker compose config scheitert im Extra-Pfad $p. Nichts ausgerollt."
+                  return 1
+                fi
+                all="$all"$'\n'"$one"
+              done <<< "${IN_EXTRA_DEPLOY_PATHS:-}"
+              all=$(printf '%s\n' "$all" | sed '/^$/d' | LC_ALL=C sort -u)
+              for img in $all; do
+                if ! timeout -k 10 60 docker manifest inspect "$img" >/dev/null 2>&1; then
+                  echo "::error::Deploy: Das Image $img ist mit der GHCR-Anmeldung dieses Laufs nicht lesbar. Unter Manage Actions access des Pakets (GitHub, Package settings) muss das Aufrufer-Repo mit Rolle Read eingetragen sein, oder das Paket gehört zu diesem Repo. Nichts ausgerollt."
+                  return 1
+                fi
+              done
+            }
+            early_image_check || exit 1
 
             # Basis-Vermerk ungültig machen, BEVOR das Ziel verändert wird (nur bei Repos
             # mit Quick-Deploy). Er wird erst nach vollständigem Erfolg neu geschrieben;

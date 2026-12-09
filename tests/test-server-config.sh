@@ -49,6 +49,8 @@ exec "$@"
 FAKE
 cat > "$BIN/timeout" <<'FAKE'
 #!/bin/bash
+# wie timeout [-k N] DAUER BEFEHL ...: Optionen und Dauer überspringen
+if [ "$1" = "-k" ]; then shift 2; fi
 shift; exec "$@"
 FAKE
 cat > "$BIN/docker" <<'FAKE'
@@ -56,7 +58,15 @@ cat > "$BIN/docker" <<'FAKE'
 echo "docker $*" >> "$FAKE_LOG"
 echo "DC=${DOCKER_CONFIG-} :: $*" >> "$FAKE_LOG.dc"
 case "$1 $2" in
-  "compose config") [ "${FAKE_FAIL:-}" = "config" ] && exit 1; printf 'app\nnginx\n'; exit 0 ;;
+  "compose config")
+    [ "${FAKE_FAIL:-}" = "config" ] && exit 1
+    # ohne --services: normalisierte Compose-Datei aus .fake-compose im aktuellen Ordner (Frühprüfung der Images)
+    case "$*" in *--services*) printf 'app\nnginx\n' ;; *) [ -f "$PWD/.fake-compose" ] && cat "$PWD/.fake-compose" ;; esac
+    exit 0 ;;
+  "manifest inspect")
+    # FAKE_MANIFEST_MISSING: durch Leerzeichen getrennte Images, die nicht lesbar sind
+    case " ${FAKE_MANIFEST_MISSING:-} " in *" $3 "*) exit 1 ;; esac
+    exit 0 ;;
   "compose pull") [ "${FAKE_FAIL:-}" = "pull" ] && exit 1; exit 0 ;;
   "compose up")
     [ "${FAKE_FAIL:-}" = "up" ] && exit 1
@@ -93,7 +103,7 @@ setup() { # -> $SRV (deploy-path), $STG (Staging am Ziel), alte Dateien am Ziel,
 }
 run_full() { # extra-env... (Namen=Wert) -> Exit-Code des Deploy-Skripts; Ausgabe in $WORK/full.out
   INPUT_DEPLOY_PATH="$SRV" INPUT_APP_CONTAINER="${APP_CONTAINER-app}" INPUT_STATEFUL_SERVICES="" GITHUB_SHA_VALUE="" \
-    INPUT_PRE_DEPLOY_COMMANDS="${PRE_HOOK-}" INPUT_POST_DEPLOY_COMMANDS="${POST_HOOK-}" \
+    INPUT_PRE_DEPLOY_COMMANDS="${PRE_HOOK-}" INPUT_POST_DEPLOY_COMMANDS="${POST_HOOK-}" INPUT_EXTRA_DEPLOY_PATHS="${EXTRA-}" \
     INPUT_NGINX_CONFIG_CONTAINER="${NGINX_CONTAINER-nickheymann-nginx}" INPUT_NGINX_CONFIG_FILE="${NGINX_FILE-nginx.conf}" \
     NEEDS_CONFIG_HASHES="docker-compose.yml=$HC,nginx.conf=$HN" CFG_STAGE_VALUE="$STG" \
     "$EXTRACT" "$WF" full-deploy "Deploy to Hetzner" --key script > "$WORK/full.sh"
@@ -200,6 +210,65 @@ expect "pre-Hook: docker run mit DOCKER_CONFIG des Laufs" "1" "$(grep -c "^DC=$G
 expect "post-Hook: docker compose exec mit DOCKER_CONFIG des Laufs" "1" "$(grep -c "^DC=$GHCR_DC_TEST :: compose exec -T app" "$WORK/fake.log.dc")"
 expect "Hooks: alle Docker-Aufrufe mit dem Ordner dieses Laufs" "0" "$(grep -vc "^DC=$GHCR_DC_TEST :: " "$WORK/fake.log.dc")"
 
+image_suite() {
+echo "== Frühprüfung der Images: alle ghcr.io-Images aller Pfade lesbar, build:-Dienste und Docker-Hub-Images ausgenommen"
+setup_images() { # Hauptpfad mit vier Diensten, Extra-Pfad mit einem ghcr.io-Image
+  setup; EXTRA_DIR="$WORK/extra"; rm -rf "$EXTRA_DIR"; mkdir -p "$EXTRA_DIR"
+  cat > "$SRV/.fake-compose" <<'YAML'
+name: haupt
+services:
+  app:
+    image: ghcr.io/nickheymann/haupt:latest
+  datenbank:
+    image: postgres:16
+  gebaut:
+    build:
+      context: .
+    image: ghcr.io/nickheymann/gebaut:latest
+  zitiert:
+    image: "ghcr.io/nickheymann/zitiert:1"
+volumes:
+  daten: {}
+YAML
+  cat > "$EXTRA_DIR/.fake-compose" <<'YAML'
+services:
+  staging:
+    image: ghcr.io/nickheymann/extra:latest
+YAML
+  : > "$WORK/fake.log.dc"
+}
+setup_images
+EXTRA="$EXTRA_DIR" run_full FAKE_NGINX_HASH="$HN" FAKE_LABEL=1111111111111111111111111111111111111111; RC=$?
+expect "alle lesbar: Exit 0" "0" "$RC"; [ "$RC" -eq 0 ] || tail -15 "$WORK/full.out"
+for img in haupt zitiert extra; do
+  expect "manifest inspect für ghcr.io/nickheymann/$img" "1" "$(grep -c "^docker manifest inspect ghcr.io/nickheymann/$img" "$WORK/fake.log")"
+done
+expect "kein manifest inspect für build:-Dienst und Docker-Hub-Image" "0" "$(grep -c '^docker manifest inspect .*\(gebaut\|postgres\)' "$WORK/fake.log")"
+expect "manifest inspect je Image genau einmal" "3" "$(grep -c '^docker manifest inspect' "$WORK/fake.log")"
+first_change=$(grep -n '^docker compose \(pull\|up\)' "$WORK/fake.log" | head -1 | cut -d: -f1)
+last_inspect=$(grep -n '^docker manifest inspect' "$WORK/fake.log" | tail -1 | cut -d: -f1)
+[ -n "$first_change" ] && [ -n "$last_inspect" ] && [ "$last_inspect" -lt "$first_change" ] && ok "alle Prüfungen vor dem ersten pull und up" || fail "Prüfungen nicht vor pull und up ($last_inspect, $first_change)"
+
+for fall in "extra:ghcr.io/nickheymann/extra:latest" "haupt:ghcr.io/nickheymann/haupt:latest" "zitiert:ghcr.io/nickheymann/zitiert:1"; do
+  setup_images
+  MISS="${fall#*:}"
+  EXTRA="$EXTRA_DIR" run_full FAKE_NGINX_HASH="$HN" FAKE_MANIFEST_MISSING="$MISS"; RC=$?
+  [ "$RC" -ne 0 ] && ok "${fall%%:*} nicht lesbar: Lauf rot" || fail "${fall%%:*} nicht lesbar: Lauf nicht rot"
+  grep -q "$MISS" "$WORK/full.out" && grep -q 'Manage Actions access' "$WORK/full.out" && grep -q 'Nichts ausgerollt' "$WORK/full.out" \
+    && ok "${fall%%:*}: Meldung nennt Image und Manage Actions access" || fail "${fall%%:*}: Meldung unvollständig"
+  expect "${fall%%:*}: kein pull, kein up" "0" "$(grep -c '^docker compose \(pull\|up\)' "$WORK/fake.log")"
+  expect "${fall%%:*}: Dateien unverändert" "compose alt|nginx alt|" "$(content)"
+done
+
+setup_images; rm -f "$SRV/.fake-compose"
+EXTRA="$EXTRA_DIR" run_full FAKE_NGINX_HASH="$HN" FAKE_MANIFEST_MISSING="ghcr.io/nickheymann/extra:latest"; RC=$?
+[ "$RC" -ne 0 ] && ok "Hauptpfad ohne ghcr-Image, Extra-Pfad nicht lesbar: Lauf rot" || fail "Extra-Pfad-Fehler bleibt unbemerkt"
+setup_images; FAKE_FAIL=config EXTRA="$EXTRA_DIR" run_full FAKE_NGINX_HASH="$HN" FAKE_FAIL=config; RC=$?
+[ "$RC" -ne 0 ] && grep -q 'docker compose config scheitert' "$WORK/full.out" && ok "compose config scheitert: Abbruch mit Meldung" || fail "compose-config-Fehler ohne Meldung"
+
+}
+image_suite
+
 echo "== GHCR-Anmeldeordner fehlt, ist Symlink oder leer: Abbruch vor jeder Änderung, kein Docker-Aufruf"
 for fall in fehlt symlink leer config-symlink; do
   setup; : > "$WORK/fake.log.dc"
@@ -226,5 +295,18 @@ for name in "$WORK/fremd/x-1-abcdef012345-a1" "$GHCR_BASIS_TEST/Test-1-abcdef012
   expect "Name '$name': kein Docker-Aufruf" "0" "$(wc -l < "$WORK/fake.log.dc" | tr -d ' ')"
 done
 
+echo "== Mutantenprobe Frühprüfung"
+mut_image() { # name sed-ausdruck
+  local p0=$PASS f0=$FAIL wf0="$WF"
+  sed -e "$2" "$WF" > "$WORK/wf-mut.yml"
+  if cmp -s "$WF" "$WORK/wf-mut.yml"; then PASS=$p0; FAIL=$f0; fail "Mutant $1 ändert den Workflow nicht"; return; fi
+  WF="$WORK/wf-mut.yml"; image_suite > /dev/null 2>&1; WF="$wf0"
+  local rot=$((FAIL - f0)); PASS=$p0; FAIL=$f0
+  if [ "$rot" -gt 0 ]; then ok "Mutant $1: $rot Prüfungen rot"; else fail "Mutant $1 bleibt grün"; fi
+}
+mut_image 'nur Hauptpfad geprüft' '/all="\$all"\$/d'
+mut_image 'Frühprüfung entfernt' 's#^\( *\)early_image_check || exit 1#\1:#'
+mut_image 'build:-Dienste mitgeprüft' 's#!build && ##'
+mut_image 'Docker-Hub-Images mitgeprüft' 's# && img ~ /^ghcr\\.io\\//##'
 echo "== Ergebnis: $PASS ok, $FAIL fehlend"
 [ "$FAIL" -eq 0 ]

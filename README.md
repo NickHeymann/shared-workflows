@@ -32,9 +32,13 @@ needs no `runner:` input to get self-hosted CI.
    on the server with the `GITHUB_TOKEN` of the run, into its own folder
    `/run/ghcr-deploy/<repo>-<run_id>-<random>-a<attempt>` (`DOCKER_CONFIG`), and deletes the
    folder at the end of the job (also after a failure or cancel, step "GHCR-Anmeldung aufräumen").
-   The token is passed on stdin only, never in `envs`, never in a command line. The package must
-   be readable by the repo's `GITHUB_TOKEN`: the calling job needs `packages: read` or `write`
-   (step 3), and the package must belong to the repo or list it under "Manage Actions access".
+   The token is passed on stdin only, never in `envs`, never in a command line. Every
+   ghcr.io image used by the compose files in `deploy-path` and in all `extra-deploy-paths`
+   (and by your hooks) must be readable by the repo's `GITHUB_TOKEN`: the calling job needs
+   `packages: read` or `write` (step 3), and each package must belong to the repo or list it
+   under "Manage Actions access". Before any change the deploy checks all ghcr.io images of
+   all paths (services with `build:` and Docker Hub images excepted) with
+   `docker manifest inspect` and stops with "Nichts ausgerollt" naming the unreadable image.
    An old, still existing `GHCR_TOKEN` secret is ignored by v1.8.5.
 
 3. **Reference the shared deploy workflow** in `.github/workflows/deploy.yml`:
