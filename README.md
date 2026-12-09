@@ -24,20 +24,24 @@ needs no `runner:` input to get self-hosted CI.
    It uses a PAT (`gh auth token`) so it re-registers automatically after reboots —
    no expiring registration token to babysit.
 
-2. **Set the two repo secrets** (the deploy job needs them):
+2. **Set the repo secret** (the deploy job needs it):
    ```bash
-   GHCR=$(~/.claude/scripts/credential-helper.sh github-ghcr)
-   echo "$GHCR" | gh secret set GHCR_TOKEN --repo NickHeymann/<repo>
    # SSH_PRIVATE_KEY: the deploy key for root@46.224.6.69 (copy from a working repo if new)
    ```
-   `GHCR_TOKEN` lets the server pull the freshly-built image from ghcr.io.
-   **Expired `GHCR_TOKEN` is the #1 cause of `denied: denied` at the deploy step.**
+   No `GHCR_TOKEN` secret is needed any more (from v1.8.5). The full deploy logs in to ghcr.io
+   on the server with the `GITHUB_TOKEN` of the run, into its own folder
+   `/run/ghcr-deploy/<repo>-<run_id>-<random>-a<attempt>` (`DOCKER_CONFIG`), and deletes the
+   folder at the end of the job (also after a failure or cancel, step "GHCR-Anmeldung aufräumen").
+   The token is passed on stdin only, never in `envs`, never in a command line. The package must
+   be readable by the repo's `GITHUB_TOKEN`: the calling job needs `packages: read` or `write`
+   (step 3), and the package must belong to the repo or list it under "Manage Actions access".
+   An old, still existing `GHCR_TOKEN` secret is ignored by v1.8.5.
 
 3. **Reference the shared deploy workflow** in `.github/workflows/deploy.yml`:
    ```yaml
    jobs:
      deploy:
-       uses: NickHeymann/shared-workflows/.github/workflows/deploy-hetzner.yml@main
+       uses: NickHeymann/shared-workflows/.github/workflows/deploy-hetzner.yml@v1.8.5
        permissions: { contents: read, packages: write }
        with:
          image-name: nickheymann/<repo>
@@ -219,6 +223,10 @@ Workflows schreibt das public-volume nicht und braucht den Input nicht.
 Test (Trockenlauf des Shell-Teils gegen ein Attrappen-Repo, loest keinen Deploy aus):
 `tests/test-quick-deploy.sh` (Voraussetzung: bash, git, ruby). Mit einer älteren Fassung der
 Workflow-Datei als Argument muss er rot werden.
+
+GHCR-Anmeldung (Ordnername, Anmeldeschritt, Aufräumschritt): `tests/test-ghcr-ordner.sh` (Voraussetzung:
+bash, ruby; ssh und flock sind Attrappen, es wird nichts nach `/run` geschrieben). Der Test enthält eine
+Mutantenprobe: jeder Mutant des Aufräum- und Anmeldeskripts muss rot werden.
 
 **Ausdrucksgrenze (GitHub, 21000 Zeichen).** Ein `run:`- oder `script:`-Block mit `${{` zählt für
 GitHub als ein Ausdruck; über 21000 Zeichen (nach dem Ausrücken) lehnt GitHub die ganze Datei ab

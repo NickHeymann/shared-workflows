@@ -12,6 +12,13 @@ EXTRACT="$HERE/extract-step.rb"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/sc-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
+# GHCR-Anmeldeordner dieses Laufs (das Deploy-Skript verlangt ihn, Schritt "GHCR-Anmeldung in eigenem Ordner"); der Grundpfad
+# ist für den Test umgebogen (tests/extract-step.rb), geschrieben wird nie nach /run.
+export GHCR_BASIS_TEST="$WORK/ghcr"
+export GHCR_DC_TEST="$GHCR_BASIS_TEST/test-1-abcdef012345-a1"
+mkdir -p -m 700 "$GHCR_DC_TEST"
+printf '{}\n' > "$GHCR_DC_TEST/config.json"
+
 PASS=0
 FAIL=0
 ok()   { PASS=$((PASS + 1)); echo "  ok    $1"; }
@@ -47,6 +54,7 @@ FAKE
 cat > "$BIN/docker" <<'FAKE'
 #!/bin/bash
 echo "docker $*" >> "$FAKE_LOG"
+echo "DC=${DOCKER_CONFIG-} :: $*" >> "$FAKE_LOG.dc"
 case "$1 $2" in
   "compose config") [ "${FAKE_FAIL:-}" = "config" ] && exit 1; printf 'app\nnginx\n'; exit 0 ;;
   "compose pull") [ "${FAKE_FAIL:-}" = "pull" ] && exit 1; exit 0 ;;
@@ -172,6 +180,40 @@ for AC in app ""; do
   expect "app-container='$AC': Exit 0" "0" "$RC"
   expect "app-container='$AC': Sperre auf dem Deploy-Pfad genau einmal" "1" "$(grep -c "^flock $(cd "$SRV" && pwd -P)/.deploy.lock$" "$WORK/fake.log")"
   expect "app-container='$AC': Dateien eingespielt" "compose neu|nginx neu|" "$(content)"
+done
+
+echo "== GHCR-Anmeldeordner: jeder Docker-Aufruf des Deploys nutzt den Ordner dieses Laufs"
+setup; : > "$WORK/fake.log.dc"
+run_full FAKE_NGINX_HASH="$HN" FAKE_LABEL=1111111111111111111111111111111111111111; RC=$?
+expect "Exit 0" "0" "$RC"
+[ -s "$WORK/fake.log.dc" ] && ok "Docker wurde aufgerufen" || fail "kein Docker-Aufruf protokolliert"
+expect "alle Docker-Aufrufe mit DOCKER_CONFIG=Ordner dieses Laufs" "0" "$(grep -vc "^DC=$GHCR_DC_TEST :: " "$WORK/fake.log.dc")"
+expect "kein docker login im Deploy-Skript" "0" "$(grep -c '^docker login' "$WORK/fake.log")"
+
+echo "== GHCR-Anmeldeordner fehlt, ist Symlink oder leer: Abbruch vor jeder Änderung, kein Docker-Aufruf"
+for fall in fehlt symlink leer config-symlink; do
+  setup; : > "$WORK/fake.log.dc"
+  SAVE="$WORK/ghcr-weg"; rm -rf "$SAVE"; mv "$GHCR_DC_TEST" "$SAVE"
+  case "$fall" in
+    fehlt) ;;
+    symlink) ln -s "$SAVE" "$GHCR_DC_TEST" ;;
+    leer) mkdir -m 700 "$GHCR_DC_TEST"; : > "$GHCR_DC_TEST/config.json" ;;
+    config-symlink) mkdir -m 700 "$GHCR_DC_TEST"; ln -s "$SAVE/config.json" "$GHCR_DC_TEST/config.json" ;;
+  esac
+  run_full FAKE_NGINX_HASH="$HN"; RC=$?
+  [ "$RC" -ne 0 ] && ok "$fall: Lauf rot" || fail "$fall: Lauf nicht rot"
+  grep -q 'Nichts ausgerollt' "$WORK/full.out" && ok "$fall: Meldung nennt: nichts ausgerollt" || fail "$fall: keine Meldung"
+  expect "$fall: kein Docker-Aufruf" "0" "$(wc -l < "$WORK/fake.log.dc" | tr -d ' ')"
+  expect "$fall: Dateien unverändert" "compose alt|nginx alt|" "$(content)"
+  rm -rf "$GHCR_DC_TEST"; mv "$SAVE" "$GHCR_DC_TEST"
+done
+
+echo "== Ordnername ungültig oder außerhalb des Grundpfads: Abbruch vor jeder Änderung"
+for name in "$WORK/fremd/x-1-abcdef012345-a1" "$GHCR_BASIS_TEST/Test-1-abcdef012345-a1" "$GHCR_BASIS_TEST/test-1x-abcdef012345-a1" "$GHCR_BASIS_TEST/" ""; do
+  setup; : > "$WORK/fake.log.dc"
+  GHCR_DC_VALUE="$name" run_full FAKE_NGINX_HASH="$HN"; RC=$?
+  [ "$RC" -ne 0 ] && ok "Name '$name': Lauf rot" || fail "Name '$name': Lauf nicht rot"
+  expect "Name '$name': kein Docker-Aufruf" "0" "$(wc -l < "$WORK/fake.log.dc" | tr -d ' ')"
 done
 
 echo "== Ergebnis: $PASS ok, $FAIL fehlend"

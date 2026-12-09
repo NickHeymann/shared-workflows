@@ -13,6 +13,13 @@ EXTRACT="$HERE/extract-step.rb"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/qd-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
+# GHCR-Anmeldeordner dieses Laufs (das Deploy-Skript verlangt ihn, Schritt "GHCR-Anmeldung in eigenem Ordner"); der Grundpfad
+# ist für den Test umgebogen (tests/extract-step.rb), geschrieben wird nie nach /run.
+export GHCR_BASIS_TEST="$WORK/ghcr"
+export GHCR_DC_TEST="$GHCR_BASIS_TEST/test-1-abcdef012345-a1"
+mkdir -p -m 700 "$GHCR_DC_TEST"
+printf '{}\n' > "$GHCR_DC_TEST/config.json"
+
 PASS=0
 FAIL=0
 ok()   { PASS=$((PASS + 1)); echo "  ok    $1"; }

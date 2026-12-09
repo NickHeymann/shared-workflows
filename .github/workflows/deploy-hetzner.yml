@@ -96,6 +96,7 @@ jobs:
       quick: ${{ steps.check.outputs.quick }}
       base: ${{ steps.check.outputs.base }}
       stage: ${{ steps.stage.outputs.dir }}
+      ghcr: ${{ steps.ghcr.outputs.name }}
       config-files: ${{ steps.cfg.outputs.files }}
       config-hashes: ${{ steps.cfg.outputs.hashes }}
     steps:
@@ -108,6 +109,15 @@ jobs:
       - name: Staging name
         id: stage
         run: echo "dir=quick-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> "$GITHUB_OUTPUT"
+
+      # Name des GHCR-Anmeldeordners am Server (je Aufruf dieses Workflows eindeutig, auch bei Matrix):
+      # <repo>-<run_id>-<zufall>, Repo klein, andere Zeichen zu "-", höchstens 40 Zeichen. Der Versuch (-a<n>) kommt im Job dazu.
+      - name: GHCR-Ordnername
+        id: ghcr
+        run: |
+          repo=$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' | sed 's/^-*//' | cut -c1-40)
+          [ -n "$repo" ] || repo=repo
+          echo "name=${repo}-${GITHUB_RUN_ID}-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n')" >> "$GITHUB_OUTPUT"
 
       # Server-Konfigurationsdateien (server-config-files): Liste prüfen und den sha256 jeder
       # Datei im Checkout bilden. Leere Eingabe = nichts zu tun (altes Verhalten). Eine ungültige
@@ -775,6 +785,8 @@ jobs:
     env:
       # Staging-Verzeichnis der Server-Konfigurationsdateien am Ziel (je Lauf und Versuch)
       CFG_STAGE: /tmp/${{ needs.detect-changes.outputs.stage }}-cfg-a${{ github.run_attempt }}
+      # GHCR-Anmeldeordner dieses Laufs am Server (Schritte "GHCR-Anmeldung in eigenem Ordner" und "GHCR-Anmeldung aufräumen")
+      GHCR_DC: /run/ghcr-deploy/${{ needs.detect-changes.outputs.ghcr }}-a${{ github.run_attempt }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -985,10 +997,40 @@ jobs:
             bash "$RUNNER_TEMP/build-slot.sh" release
           fi
 
+      # GHCR-Anmeldung in eigenem Ordner (Plan hetzner-ghcr, S3): Der Deploy meldet root am Server nicht mehr dauerhaft bei ghcr.io
+      # an, sondern je Lauf in $GHCR_DC (/run/ghcr-deploy/<Name>) mit dem GITHUB_TOKEN dieses Laufs. Das Token geht nur über stdin
+      # an docker login (nie in argv, nie in envs der appleboy-Aktion, nie ins Log) und steht in der Umgebung nur dieses Schritts,
+      # nicht im ssh-Kindprozess. Der Hostschlüssel ist fest (StrictHostKeyChecking=yes).
+      - name: GHCR-Anmeldung in eigenem Ordner
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          GHCR_HOST: 46.224.6.69
+        run: |
+          umask 077
+          fehler() { echo "::error::GHCR-Anmeldung: $1 Nichts wurde geändert."; exit 1; }
+          GHCR_BASIS=/run/ghcr-deploy
+          command -v ssh >/dev/null 2>&1 || fehler 'ssh fehlt am Runner.'
+          [[ "$GHCR_USER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$ ]] || fehler 'Der Benutzername hat kein gültiges Format.'
+          case "${GHCR_DC-}" in "$GHCR_BASIS"/?*) ;; *) fehler 'Der Anmeldeordner liegt nicht unter dem Grundpfad.' ;; esac
+          [[ "${GHCR_DC#"$GHCR_BASIS"/}" =~ ^[a-z0-9][a-z0-9-]{0,39}-[0-9]+-[0-9a-f]{12}-a[0-9]+$ ]] || fehler 'Der Ordnername hat kein gültiges Format.'
+          [ -n "$GHCR_TOKEN" ] && [ -n "$GHCR_KEY" ] || fehler 'Token oder Schlüssel fehlt.'
+          D="${RUNNER_TEMP:?}/ghcr-login"
+          rm -rf -- "$D"
+          mkdir -m 700 "$D"
+          K="$D/schluessel"
+          KH="$D/known_hosts"
+          printf '%s\n' "$GHCR_KEY" > "$K"
+          # Fester Hostschlüssel des Servers (öffentlich, ed25519, Betrieb M1 vom 09.12.2026).
+          printf '%s ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEt5Qg1i5qCqksiLDntz6G50op//3Q2VlEFkg0tP5Cwv\n' "$GHCR_HOST" > "$KH"
+          printf '%s' "$GHCR_TOKEN" | env -u GHCR_TOKEN ssh -i "$K" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KH" -o ConnectTimeout=30 root@"$GHCR_HOST" "set -eu; umask 077; [ ! -L '$GHCR_BASIS' ]; mkdir -p '$GHCR_BASIS'; chmod 700 '$GHCR_BASIS'; mkdir -m 700 '$GHCR_DC'; DOCKER_CONFIG='$GHCR_DC' docker login ghcr.io -u '$GHCR_USER' --password-stdin"
+
       - name: Deploy to Hetzner
         uses: appleboy/ssh-action@v1.2.5
         env:
-          GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
           EXPECTED_BASE: ${{ needs.detect-changes.outputs.base }}
           # Werte aus Ausdrücken kommen als Umgebungsvariablen in das Skript (envs unten):
           # der script-Block enthält keinen Ausdruck, weil GitHub einen Block mit ${{ als EINEN
@@ -1003,17 +1045,28 @@ jobs:
           IN_POST_DEPLOY_COMMANDS: ${{ inputs.post-deploy-commands }}
           IN_CONFIG_HASHES: ${{ needs.detect-changes.outputs.config-hashes }}
           IN_CFG_STAGE: ${{ env.CFG_STAGE }}
+          IN_GHCR_DC: ${{ env.GHCR_DC }}
         with:
           host: 46.224.6.69
           username: root
           key: ${{ secrets.SSH_PRIVATE_KEY }}
-          envs: GHCR_TOKEN,EXPECTED_BASE,IN_STATEFUL_SERVICES,IN_DEPLOY_PATH,IN_APP_CONTAINER,IN_EXTRA_DEPLOY_PATHS,IN_NGINX_CONFIG_CONTAINER,IN_NGINX_CONFIG_FILE,IN_PRE_DEPLOY_COMMANDS,IN_POST_DEPLOY_COMMANDS,IN_CONFIG_HASHES,IN_CFG_STAGE
+          envs: EXPECTED_BASE,IN_STATEFUL_SERVICES,IN_DEPLOY_PATH,IN_APP_CONTAINER,IN_EXTRA_DEPLOY_PATHS,IN_NGINX_CONFIG_CONTAINER,IN_NGINX_CONFIG_FILE,IN_PRE_DEPLOY_COMMANDS,IN_POST_DEPLOY_COMMANDS,IN_CONFIG_HASHES,IN_CFG_STAGE,IN_GHCR_DC
           timeout: 30s
           command_timeout: 15m
           script: |
             set -euo pipefail
 
-            echo "$GHCR_TOKEN" | docker login ghcr.io -u nickheymann --password-stdin
+            # GHCR-Anmeldung dieses Laufs (Schritt "GHCR-Anmeldung in eigenem Ordner"): nur lesen, abbrechen, keine Änderung.
+            # Ohne gültigen Ordner endet der Lauf hier, bevor irgendetwas am Ziel geschieht (kein Rückfall auf /root/.docker).
+            GHCR_BASIS=/run/ghcr-deploy
+            GHCR_DC="${IN_GHCR_DC-}"
+            case "$GHCR_DC" in "$GHCR_BASIS"/?*) ;; *) echo "::error::Deploy: IN_GHCR_DC fehlt oder liegt nicht unter $GHCR_BASIS. Nichts ausgerollt."; exit 1 ;; esac
+            [[ "${GHCR_DC#"$GHCR_BASIS"/}" =~ ^[a-z0-9][a-z0-9-]{0,39}-[0-9]+-[0-9a-f]{12}-a[0-9]+$ ]] || { echo "::error::Deploy: Der Name des GHCR-Anmeldeordners hat kein gültiges Format. Nichts ausgerollt."; exit 1; }
+            if [ -L "$GHCR_BASIS" ] || [ ! -d "$GHCR_DC" ] || [ -L "$GHCR_DC" ] || [ ! -s "$GHCR_DC/config.json" ] || [ -L "$GHCR_DC/config.json" ]; then
+              echo "::error::Deploy: Der GHCR-Anmeldeordner dieses Laufs fehlt, ist ein Symlink oder hat keine config.json. Nichts ausgerollt."
+              exit 1
+            fi
+            export DOCKER_CONFIG="$GHCR_DC"
 
             # Compose-Start: Zustandsdienste (Redis, Datenbanken, ...) nie zwangsweise
             # neu erzeugen, sonst verlieren Queue-Worker und Scheduler waehrend des
@@ -1496,6 +1549,59 @@ jobs:
             else
               echo "::warning::Aufräumen übersprungen: exklusive Docker-Sperre nicht erhalten (ein anderer Deploy pullt gerade oder die Sperrdatei fehlt). Der Deploy selbst ist ausgerollt."
             fi
+
+      # GHCR-Anmeldung aufräumen (Plan hetzner-ghcr, S3): Immer, auch nach Abbruch. Wartet befristet (W=900 s gemeinsam für alle Sperren),
+      # bis das Deploy-Skript am Server seine Deploy-Sperren (<pfad>/.deploy.lock) freigibt, sonst scheitert ein weiterlaufendes Skript
+      # am nächsten Pull, und löscht dann genau den Ordner dieses Laufs. Eine Sperrdatei wird nie angelegt. Nach Ablauf von W wird
+      # trotzdem gelöscht und der Schritt ist rot. Existiert der Ordner nicht (Anmeldung nie erreicht), wird nicht gewartet.
+      # Werte nur über env/envs, damit der Skript-Block kein ${{ enthält (tests/test-expression-length.sh).
+      - name: GHCR-Anmeldung aufräumen (Server)
+        if: always()
+        uses: appleboy/ssh-action@v1.2.5
+        env:
+          IN_GHCR_DC: ${{ env.GHCR_DC }}
+          IN_DEPLOY_PATH: ${{ inputs.deploy-path }}
+          IN_EXTRA_DEPLOY_PATHS: ${{ inputs.extra-deploy-paths }}
+        with:
+          host: 46.224.6.69
+          username: root
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          envs: IN_GHCR_DC,IN_DEPLOY_PATH,IN_EXTRA_DEPLOY_PATHS
+          timeout: 30s
+          # W=900 s plus Rumpf
+          command_timeout: 17m
+          script: |
+            set -u
+            W=900
+            GHCR_BASIS=/run/ghcr-deploy
+            ungueltig() { echo '::warning::GHCR-Aufräumen: Ordnername fehlt oder hat kein gültiges Format, nichts gelöscht.'; exit 0; }
+            GHCR_DC="${IN_GHCR_DC-}"
+            # Nur ein direktes Kind des Grundpfads mit genau dem Namensmuster <repo>-<run_id>-<zufall>-a<versuch> wird gelöscht.
+            case "$GHCR_DC" in "$GHCR_BASIS"/?*) ;; *) ungueltig ;; esac
+            [[ "${GHCR_DC#"$GHCR_BASIS"/}" =~ ^[a-z0-9][a-z0-9-]{0,39}-[0-9]+-[0-9a-f]{12}-a[0-9]+$ ]] || ungueltig
+            if [ -L "$GHCR_BASIS" ]; then echo '::error::GHCR-Aufräumen: Grundpfad ist ein Symlink, nichts gelöscht.'; exit 1; fi
+            if [ ! -e "$GHCR_DC" ] && [ ! -L "$GHCR_DC" ]; then echo 'GHCR-Aufräumen: kein Anmeldeordner vorhanden, nichts zu löschen.'; exit 0; fi
+            ROT=0
+            # Gleiche Pfadliste wie das Deploy-Skript (Hauptpfad und Extra-Pfade, je Pfad <pfad>/.deploy.lock).
+            LOCK_PATHS=$(printf '%s\n%s\n' "${IN_DEPLOY_PATH:-}" "${IN_EXTRA_DEPLOY_PATHS:-}" | xargs -n1) || LOCK_PATHS=""
+            ende=$(( $(date +%s) + W ))
+            while IFS= read -r lock_path; do
+              [ -n "$lock_path" ] || continue
+              rest=$(( ende - $(date +%s) ))
+              if [ "$rest" -le 0 ]; then break; fi
+              LOCK="$lock_path/.deploy.lock"
+              if [ -e "$LOCK" ]; then
+                flock -w "$rest" "$LOCK" true || { echo "::error::Sperre $LOCK nach $W s noch belegt (eigenes Skript oder anderer Halter); Zustand von App und nginx prüfen"; ROT=1; }
+              fi
+            done <<< "$LOCK_PATHS"
+            rm -rf -- "$GHCR_DC"
+            if [ -e "$GHCR_DC" ] || [ -L "$GHCR_DC" ]; then echo "::error::GHCR-Anmeldeordner $GHCR_DC ist nach dem Löschen noch vorhanden."; ROT=1; fi
+            exit "$ROT"
+
+      - name: GHCR-Anmeldung aufräumen (Runner)
+        if: always()
+        shell: bash
+        run: rm -rf -- "${RUNNER_TEMP:?}/ghcr-login"
 
       # Staging-Verzeichnis der Konfigurationsdateien am Ziel auch bei Fehler oder Abbruch entfernen.
       - name: Remove server config staging dir on server
