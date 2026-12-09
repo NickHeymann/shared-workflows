@@ -137,6 +137,8 @@ login_suite() {
   [ "$RC" -ne 0 ] && grep -q 'lehnt den Schlüssel' "$WORK/login.out" && ok "Login abgelehnt: rot mit eigener Meldung" || fail "Login-Fehler ohne eigene Meldung"
   run_login FAKE_SSH_RC=255 FAKE_SSH_ERR='ssh: connect to host 46.224.6.69 port 22: Connection timed out'; RC=$?
   [ "$RC" -ne 0 ] && grep -q 'Keine Verbindung zu 46.224.6.69' "$WORK/login.out" && ok "Verbindung fehlt: rot mit eigener Meldung" || fail "Verbindungsfehler ohne eigene Meldung"
+  run_login FAKE_SSH_RC=1 FAKE_SSH_ERR="mkdir: cannot create directory '/run/ghcr-deploy/x': Permission denied"; RC=$?
+  [ "$RC" -ne 0 ] && grep -q 'Befehl am Server scheiterte (Exit 1)' "$WORK/login.out" && ! grep -q 'lehnt den Schlüssel' "$WORK/login.out" && ok "mkdir Permission denied (Exit 1): Befehl am Server, nicht Schlüssel" || fail "Permission denied am Server falsch eingeordnet"
   run_login FAKE_SSH_RC=1 FAKE_SSH_ERR='Error response from daemon: denied'; RC=$?
   [ "$RC" -ne 0 ] && grep -q 'Befehl am Server scheiterte (Exit 1)' "$WORK/login.out" && ok "docker login scheitert: rot mit eigener Meldung" || fail "Server-Befehlsfehler ohne eigene Meldung"
 }
@@ -357,6 +359,9 @@ mutant 'ssh ohne -F /dev/null' 's#ssh -F /dev/null -i#ssh -i#' login
 mutant 'Schlüsselvariable bleibt im ssh-Kind (env -u GHCR_KEY entfernt)' 's# -u GHCR_KEY##' login
 mutant 'ssh-Fehler ohne Einordnung (Hostschlüssel)' '/Hostschlüssel des Servers stimmt/s#fehler .*#:#' login
 mutant 'ssh-Fehler ohne Einordnung (Verbindung)' '/Keine Verbindung zu/s#fehler .*#:#' login
+mutant 'Permission denied ohne Exit-255-Bindung' 's#elif \[ "\$rc" -eq 255 \] \&\& grep -q .Permission denied.#elif grep -q "Permission denied"#' login
+mutant 'ssh-Fehler ohne Einordnung (Schlüssel abgelehnt)' '/lehnt den Schlüssel SSH_PRIVATE_KEY ab/s#fehler .*#:#' login
+mutant 'ssh-Fehler ohne Einordnung (Befehl am Server)' '/Der Befehl am Server scheiterte/s#fehler .*#:#' login
 mutant 'Benutzername nicht geprüft' '/GHCR_USER" =~/d' login
 mutant 'Ordnername nicht geprüft' '/GHCR_DC#/d' login
 # Mutant am Workflow selbst: GHCR_TOKEN wieder in envs des Deploy-Schritts (die statische Prüfung muss rot werden)

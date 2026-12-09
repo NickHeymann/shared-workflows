@@ -61,11 +61,14 @@ case "$1 $2" in
   "compose config")
     [ "${FAKE_FAIL:-}" = "config" ] && exit 1
     # ohne --services: normalisierte Compose-Datei aus .fake-compose im aktuellen Ordner (Frühprüfung der Images)
-    case "$*" in *--services*) printf 'app\nnginx\n' ;; *) [ -f "$PWD/.fake-compose" ] && cat "$PWD/.fake-compose" ;; esac
+    case "$*" in *--services*) printf 'app\nnginx\n' ;; *) if [ -f "$PWD/.fake-compose" ]; then cat "$PWD/.fake-compose"; elif [ -n "${FAKE_COMPOSE_FROM_FILE:-}" ]; then cat "$PWD/docker-compose.yml"; fi ;; esac
     exit 0 ;;
   "manifest inspect")
     # FAKE_MANIFEST_MISSING: durch Leerzeichen getrennte Images, die nicht lesbar sind
-    case " ${FAKE_MANIFEST_MISSING:-} " in *" $3 "*) exit 1 ;; esac
+    case " ${FAKE_MANIFEST_MISSING:-} " in *" $3 "*) echo "denied: permission_denied: read_package" >&2; exit 1 ;; esac
+    case " ${FAKE_MANIFEST_TIMEOUT:-} " in *" $3 "*) exit 124 ;; esac
+    case " ${FAKE_MANIFEST_NOTFOUND:-} " in *" $3 "*) echo "no such manifest: $3" >&2; exit 1 ;; esac
+    case " ${FAKE_MANIFEST_NETFAIL:-} " in *" $3 "*) echo "dial tcp: lookup ghcr.io: no such host" >&2; exit 1 ;; esac
     exit 0 ;;
   "compose pull") [ "${FAKE_FAIL:-}" = "pull" ] && exit 1; exit 0 ;;
   "compose up")
@@ -266,6 +269,39 @@ EXTRA="$EXTRA_DIR" run_full FAKE_NGINX_HASH="$HN" FAKE_MANIFEST_MISSING="ghcr.io
 setup_images; FAKE_FAIL=config EXTRA="$EXTRA_DIR" run_full FAKE_NGINX_HASH="$HN" FAKE_FAIL=config; RC=$?
 [ "$RC" -ne 0 ] && grep -q 'docker compose config scheitert' "$WORK/full.out" && ok "compose config scheitert: Abbruch mit Meldung" || fail "compose-config-Fehler ohne Meldung"
 
+
+echo "== Frühprüfung sieht die Compose-Datei aus dem Commit (nach dem Einspielen der server-config-files)"
+neu_yaml() { printf 'services:\n  app:\n    image: %s\n' "$1"; }
+setup_cfg() { # $1 altes Image, $2 neues Image (Datei im Commit)
+  setup; rm -f "$SRV/.fake-compose"
+  neu_yaml "$1" > "$SRV/docker-compose.yml"; chmod 600 "$SRV/docker-compose.yml"
+  neu_yaml "$2" > "$STG/docker-compose.yml"
+  HC=$(hash_of "$STG/docker-compose.yml")
+  ALT_INHALT=$(cat "$SRV/docker-compose.yml"; cat "$SRV/nginx.conf"); ALT_INHALT=$(printf '%s\n' "$ALT_INHALT" | tr '\n' '|')
+}
+setup_cfg ghcr.io/nickheymann/alt:1 ghcr.io/nickheymann/neu:1
+run_full FAKE_COMPOSE_FROM_FILE=1 FAKE_NGINX_HASH="$HN" FAKE_MANIFEST_MISSING="ghcr.io/nickheymann/neu:1"; RC=$?
+[ "$RC" -ne 0 ] && grep -q 'ghcr.io/nickheymann/neu:1' "$WORK/full.out" && grep -q 'Manage Actions access' "$WORK/full.out" \
+  && ok "neues Image nur im Commit unlesbar: Abbruch mit Meldung" || fail "neues Image im Commit bleibt unbemerkt"
+expect "neues Image im Commit: kein pull, kein up" "0" "$(grep -c '^docker compose \(pull\|up\)' "$WORK/fake.log")"
+expect "neues Image im Commit: Konfiguration zurückgespielt" "$ALT_INHALT" "$(content)"
+
+setup_cfg ghcr.io/nickheymann/alt:1 ghcr.io/nickheymann/neu:1
+run_full FAKE_COMPOSE_FROM_FILE=1 FAKE_NGINX_HASH="$HN" FAKE_MANIFEST_MISSING="ghcr.io/nickheymann/alt:1" FAKE_LABEL=1111111111111111111111111111111111111111; RC=$?
+expect "Image im Commit entfernt, das alte war unlesbar: Deploy läuft" "0" "$RC"
+[ "$RC" -eq 0 ] || tail -5 "$WORK/full.out"
+expect "altes Image wurde nicht geprüft, neues schon" "1" "$(grep -c '^docker manifest inspect ghcr.io/nickheymann/neu:1' "$WORK/fake.log")"
+expect "altes Image nicht geprüft" "0" "$(grep -c '^docker manifest inspect ghcr.io/nickheymann/alt:1' "$WORK/fake.log")"
+
+echo "== Fehlerarten von manifest inspect werden unterschieden"
+for fall in "FAKE_MANIFEST_TIMEOUT:Zeitüberschreitung:Manage Actions access" "FAKE_MANIFEST_NOTFOUND:nicht gefunden:Manage Actions access" "FAKE_MANIFEST_NETFAIL:nicht prüfen:Manage Actions access"; do
+  var="${fall%%:*}"; rest="${fall#*:}"; want="${rest%%:*}"; notwant="${rest#*:}"
+  setup_images
+  EXTRA="$EXTRA_DIR" run_full FAKE_NGINX_HASH="$HN" "$var=ghcr.io/nickheymann/extra:latest"; RC=$?
+  [ "$RC" -ne 0 ] && grep -q "$want" "$WORK/full.out" && ! grep -q "$notwant" "$WORK/full.out" \
+    && ok "$var: Meldung '$want', ohne Paketrechte-Hinweis" || fail "$var: falsche Meldung"
+  expect "$var: kein pull, kein up" "0" "$(grep -c '^docker compose \(pull\|up\)' "$WORK/fake.log")"
+done
 }
 image_suite
 
@@ -305,6 +341,8 @@ mut_image() { # name sed-ausdruck
   if [ "$rot" -gt 0 ]; then ok "Mutant $1: $rot Prüfungen rot"; else fail "Mutant $1 bleibt grün"; fi
 }
 mut_image 'nur Hauptpfad geprüft' '/all="\$all"\$/d'
+mut_image 'Prüfung wieder vor den server-config-files' '/^ *early_image_check || exit 1$/d; s#^\( *\)IFS=.,. read -r -a CONFIG_ENTRIES#\1early_image_check || exit 1; IFS="," read -r -a CONFIG_ENTRIES#'
+mut_image 'alle Fehler als Paketrechte gemeldet' 's#if \[ "\$rc" -eq 124 \] || \[ "\$rc" -eq 137 \]; then#if false; then#; s#elif printf .%s. "\$err" | grep -qiE .denied[^;]*; then#elif true; then#'
 mut_image 'Frühprüfung entfernt' 's#^\( *\)early_image_check || exit 1#\1:#'
 mut_image 'build:-Dienste mitgeprüft' 's#!build && ##'
 mut_image 'Docker-Hub-Images mitgeprüft' 's# && img ~ /^ghcr\\.io\\//##'

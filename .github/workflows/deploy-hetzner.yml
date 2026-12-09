@@ -1011,7 +1011,7 @@ jobs:
           GHCR_HOST: 46.224.6.69
         run: |
           umask 077
-          fehler() { echo "::error::GHCR-Anmeldung: $1 Nichts wurde geändert."; exit 1; }
+          fehler() { echo "::error::GHCR-Anmeldung: $1 Am Dienst wurde nichts geändert."; exit 1; }
           GHCR_BASIS=/run/ghcr-deploy
           command -v ssh >/dev/null 2>&1 || fehler 'ssh fehlt am Runner.'
           [[ "$GHCR_USER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$ ]] || fehler 'Der Benutzername hat kein gültiges Format.'
@@ -1035,7 +1035,7 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             if grep -qE 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED' "$D/ssh-fehler"; then
               fehler 'Der Hostschlüssel des Servers stimmt nicht mit dem festen Schlüssel überein (kein Login versucht).'
-            elif grep -q 'Permission denied' "$D/ssh-fehler"; then
+            elif [ "$rc" -eq 255 ] && grep -q 'Permission denied' "$D/ssh-fehler"; then
               fehler 'Der Server lehnt den Schlüssel SSH_PRIVATE_KEY ab (Login als root abgelehnt).'
             elif [ "$rc" -eq 255 ]; then
               fehler "Keine Verbindung zu $GHCR_HOST (ssh Exit 255, Netz oder Port)."
@@ -1299,7 +1299,8 @@ jobs:
               fi
             done
 
-            # Frühprüfung der Images (nur lesen, unter den Sperren, vor Basis-Vermerk, Konfigurationsdateien, Pull, Pre-Hook und up):
+            # Frühprüfung der Images (nur lesen, unter den Sperren; aufgerufen NACH dem Einspielen der server-config-files, damit sie die
+            # Compose-Datei aus dem Commit sieht, und vor Pull, Pre-Hook und up; das Einspielen kehrt die EXIT-Falle bei Abbruch um):
             # Alle ghcr.io-Images der Compose-Dateien in deploy-path UND allen Extra-Pfaden (Dienste mit build: ausgenommen, Docker-Hub-Images
             # werden nicht geprüft) müssen mit der GHCR-Anmeldung dieses Laufs lesbar sein. Sonst endet der Lauf hier mit klarer Meldung,
             # statt erst nach dem up des Hauptpfads am Pull eines Extra-Pfads zu scheitern. Höchstens 60 s je Image.
@@ -1316,7 +1317,7 @@ jobs:
                 END { flush() }'
             }
             early_image_check() {
-              local one all p img
+              local one all p img rc err
               if ! one=$(ghcr_images); then
                 echo "::error::Deploy: docker compose config scheitert im deploy-path. Nichts ausgerollt."
                 return 1
@@ -1333,13 +1334,23 @@ jobs:
               done <<< "${IN_EXTRA_DEPLOY_PATHS:-}"
               all=$(printf '%s\n' "$all" | sed '/^$/d' | LC_ALL=C sort -u)
               for img in $all; do
-                if ! timeout -k 10 60 docker manifest inspect "$img" >/dev/null 2>&1; then
-                  echo "::error::Deploy: Das Image $img ist mit der GHCR-Anmeldung dieses Laufs nicht lesbar. Unter Manage Actions access des Pakets (GitHub, Package settings) muss das Aufrufer-Repo mit Rolle Read eingetragen sein, oder das Paket gehört zu diesem Repo. Nichts ausgerollt."
-                  return 1
+                rc=0
+                err=$(timeout -k 10 60 docker manifest inspect "$img" 2>&1 >/dev/null) || rc=$?
+                [ "$rc" -eq 0 ] && continue
+                # Ausgabe von docker (enthält kein Token) ins Log, dann die Ursache einordnen
+                [ -n "$err" ] && printf '%s\n' "$err" | head -n 5
+                if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                  echo "::error::Deploy: Zeitüberschreitung (60 s) beim Prüfen des Images $img. Die Registry ghcr.io antwortet nicht; Paketrechte sind damit nicht geprüft. Nichts ausgerollt. Lauf wiederholen."
+                elif printf '%s' "$err" | grep -qiE 'denied|unauthorized|forbidden'; then
+                  echo "::error::Deploy: Das Image $img ist mit der GHCR-Anmeldung dieses Laufs nicht lesbar (Zugriff verweigert). Unter Manage Actions access des Pakets (GitHub, Package settings) muss das Aufrufer-Repo mit Rolle Read eingetragen sein, oder das Paket gehört zu diesem Repo. Nichts ausgerollt."
+                elif printf '%s' "$err" | grep -qiE 'not found|manifest unknown|no such manifest|name unknown'; then
+                  echo "::error::Deploy: Das Image $img wurde in der Registry nicht gefunden (Name oder Tag falsch, oder noch nicht gebaut). Nichts ausgerollt."
+                else
+                  echo "::error::Deploy: Das Image $img ließ sich nicht prüfen (Exit $rc, Registry nicht erreichbar oder unklarer Fehler, Ausgabe siehe oben). Nichts ausgerollt."
                 fi
+                return 1
               done
             }
-            early_image_check || exit 1
 
             # Basis-Vermerk ungültig machen, BEVOR das Ziel verändert wird (nur bei Repos
             # mit Quick-Deploy). Er wird erst nach vollständigem Erfolg neu geschrieben;
@@ -1544,6 +1555,9 @@ jobs:
               CONFIG_ARMED=1
               if ! config_install; then exit 1; fi
             fi
+
+            # Frühprüfung der Images mit den eingespielten Dateien; bei Abbruch spielt die EXIT-Falle die alte Konfiguration zurück.
+            early_image_check || exit 1
 
             compose_pull
 
