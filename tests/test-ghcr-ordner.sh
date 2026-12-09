@@ -28,14 +28,30 @@ cnt() { local n; n=$(grep -c "$@" 2>/dev/null); echo "${n:-0}"; } # Trefferzahl,
 zeilen() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
 
 BIN="$WORK/bin"; mkdir -p "$BIN"
+REAL_DATE="$(command -v date)"
 # flock-Attrappe: protokolliert den Aufruf und legt die Sperrdatei an, wenn sie fehlt (wie das echte flock(1) mit O_CREAT);
 # FAKE_FLOCK_SLEEP verzögert, FAKE_FLOCK_RC ist der Rückgabewert (1 = Frist abgelaufen).
+# `flock -n` (ohne Warten) liefert FAKE_FLOCK_N_RC.
 cat > "$BIN/flock" <<'FAKE'
 #!/bin/bash
 echo "flock $*" >> "$FLOCK_LOG"
-[ -e "$3" ] || : >> "$3"
+f="${*: -2:1}"
+[ -e "$f" ] || : >> "$f"
+if [ "$1" = "-n" ]; then exit "${FAKE_FLOCK_N_RC:-0}"; fi
 [ -n "${FAKE_FLOCK_SLEEP:-}" ] && sleep "$FAKE_FLOCK_SLEEP"
 exit "${FAKE_FLOCK_RC:-0}"
+FAKE
+# date-Attrappe: mit FAKE_DATE_SEQ="t1 t2 ..." liefert `date +%s` der Reihe nach diese Zeiten (der letzte Wert wiederholt sich),
+# sonst das echte date (REAL_DATE).
+cat > "$BIN/date" <<'FAKE'
+#!/bin/bash
+if [ -n "${FAKE_DATE_SEQ:-}" ] && [ "${1:-}" = "+%s" ]; then
+  n=$(cat "$FLOCK_LOG.date" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FLOCK_LOG.date"
+  read -r -a zeiten <<< "$FAKE_DATE_SEQ"
+  [ "$n" -gt "${#zeiten[@]}" ] && n=${#zeiten[@]}
+  echo "${zeiten[$((n - 1))]}"; exit 0
+fi
+exec "$REAL_DATE" "$@"
 FAKE
 # ssh-Attrappe: protokolliert Argumente, Umgebung und stdin
 cat > "$BIN/ssh" <<'FAKE'
@@ -131,8 +147,8 @@ build_clean() { # basis dc deploy-path extra-paths -> $WORK/clean.sh (mit Mutant
   fi
 }
 run_clean() { # Namen=Wert...
-  : > "$WORK/flock.log"
-  env PATH="$BIN:$PATH" FLOCK_LOG="$WORK/flock.log" "$@" bash "$WORK/clean.sh" > "$WORK/clean.out" 2>&1
+  : > "$WORK/flock.log"; rm -f "$WORK/flock.log.date"
+  env PATH="$BIN:$PATH" FLOCK_LOG="$WORK/flock.log" REAL_DATE="$REAL_DATE" "$@" bash "$WORK/clean.sh" > "$WORK/clean.out" 2>&1
 }
 fresh_world() { # Grundpfad mit eigenem und fremden Ordnern (je mit Datei), App-Ordner ohne Sperrdateien
   rm -rf "$WORK/clean-basis" "$WORK/app1" "$WORK/app2" "$WORK/app3" "$WORK/fremd" "$WORK/ziel" "$WORK/real-basis"
@@ -222,13 +238,39 @@ cleanup_suite() {
   run_clean; RC=$?
   expect "leerer deploy-path: Exit 0" "0" "$RC"
   [ ! -e "$CLEAN_BASIS/$OWN_NAME" ] && ok "leerer deploy-path: Ordner gelöscht" || fail "leerer deploy-path: Ordner noch da"
+
+  # j) Frist beim zweiten Pfad verbraucht (Zeiten 1000, 1001, 2000): der zweite Pfad wird ohne Warten geprüft, belegt = rot, Ordner weg
+  fresh_world; : > "$WORK/app1/.deploy.lock"; : > "$WORK/app2/.deploy.lock"
+  build_clean "$CLEAN_BASIS" "$CLEAN_BASIS/$OWN_NAME" "$WORK/app1" "$WORK/app2"
+  run_clean FAKE_DATE_SEQ="1000 1001 2000" FAKE_FLOCK_N_RC=1; RC=$?
+  [ "$RC" -ne 0 ] && ok "Frist verbraucht, Sperre belegt: Schritt rot" || fail "Frist verbraucht, Sperre belegt: Schritt nicht rot"
+  expect "Frist verbraucht: erster Pfad mit Wartefrist 899" "1" "$(cnt "^flock -w 899 $WORK/app1/.deploy.lock true$" "$WORK/flock.log")"
+  expect "Frist verbraucht: zweiter Pfad ohne Warten (flock -n)" "1" "$(cnt "^flock -n $WORK/app2/.deploy.lock true$" "$WORK/flock.log")"
+  grep -q 'Frist von 900 s verbraucht' "$WORK/clean.out" && ok "Meldung nennt die verbrauchte Frist" || fail "keine Meldung zur verbrauchten Frist"
+  [ ! -e "$CLEAN_BASIS/$OWN_NAME" ] && ok "Frist verbraucht: Ordner trotzdem gelöscht" || fail "Frist verbraucht: Ordner noch da"
+  fresh_world; : > "$WORK/app1/.deploy.lock"; : > "$WORK/app2/.deploy.lock"
+  build_clean "$CLEAN_BASIS" "$CLEAN_BASIS/$OWN_NAME" "$WORK/app1" "$WORK/app2"
+  run_clean FAKE_DATE_SEQ="1000 1001 2000" FAKE_FLOCK_N_RC=0; RC=$?
+  expect "Frist verbraucht, Sperre frei: Exit 0" "0" "$RC"
+  expect "Frist verbraucht, Sperre frei: zweiter Pfad geprüft" "1" "$(cnt "^flock -n $WORK/app2/.deploy.lock true$" "$WORK/flock.log")"
+
+  # k) xargs-Fehler (Pfad mit einfachem Anführungszeichen): wie im Deploy-Skript (das dann nicht sperrt und abbricht) wird nicht gewartet,
+  #    der Ordner geht trotzdem, der Schritt bleibt grün
+  fresh_world; mkdir -p "$WORK/it's"; : > "$WORK/it's/.deploy.lock"
+  build_clean "$CLEAN_BASIS" "$CLEAN_BASIS/$OWN_NAME" "$WORK/it's" ""
+  run_clean; RC=$?
+  expect "xargs-Fehler: Exit 0" "0" "$RC"
+  expect "xargs-Fehler: kein flock" "0" "$(zeilen "$WORK/flock.log")"
+  [ ! -e "$CLEAN_BASIS/$OWN_NAME" ] && ok "xargs-Fehler: Ordner gelöscht" || fail "xargs-Fehler: Ordner noch da"
+  [ -f "$CLEAN_BASIS/${FOREIGN_NAMES[0]}/config.json" ] && ok "xargs-Fehler: fremder Ordner bleibt" || fail "xargs-Fehler: fremder Ordner gelöscht"
 }
 MUT_SED=""
 cleanup_suite
 
 # ── 4. Statische Eigenschaften ───────────────────────────────────────────────
 echo "== Statisch: Token in keinem envs, Reihenfolge, if: always(), Fristen, Grundpfad genau einmal"
-ruby -ryaml - "$WF" > "$WORK/static.out" <<'RUBY'
+static_suite() { # Workflow-Datei -> Zeilen "ok ..." / "FEHLT ..." in $WORK/static.out
+ruby -ryaml - "$1" > "$WORK/static.out" <<'RUBY'
 wf = YAML.load_file(ARGV[0])
 res = []
 chk = ->(name, cond) { res << "#{cond ? 'ok   ' : 'FEHLT'} #{name}" }
@@ -271,6 +313,8 @@ while IFS= read -r line; do
   case "$line" in ok*) PASS=$((PASS + 1)); echo "  $line" ;; *) FAIL=$((FAIL + 1)); echo "  $line" ;; esac
 done < "$WORK/static.out"
 [ -s "$WORK/static.out" ] || fail "statische Prüfung lieferte nichts"
+}
+static_suite "$WF"
 
 # ── 5. Mutantenprobe ─────────────────────────────────────────────────────────
 echo "== Mutantenprobe: jeder Mutant muss die Prüfungen rot machen"
@@ -294,10 +338,22 @@ mutant 'frische Frist W je Pfad statt gemeinsamem Endzeitpunkt' 's#flock -w "\$r
 mutant 'belegte Sperre macht den Schritt nicht rot' '/noch belegt/s#ROT=1#ROT=0#' cleanup
 mutant 'Warten auch ohne Ordner' '/kein Anmeldeordner vorhanden/d' cleanup
 mutant 'Grundpfad-Symlink nicht geprüft' '/-L "\$GHCR_BASIS" \]; then echo/d' cleanup
+mutant 'Frist verbraucht: Prüfung der übrigen Pfade entfernt (alter Stand: break)' 's#if \[ -e "\$LOCK" \] \&\& ! flock -n "\$LOCK" true; then#if false; then#' cleanup
+mutant 'Frist verbraucht: belegte Sperre macht den Schritt nicht rot' '/Frist von/s#ROT=1#ROT=0#' cleanup
+mutant 'xargs entfernt (Pfade roh statt zerlegt)' 's#| xargs -n1)#| cat)#' cleanup
+mutant 'Token in der Befehlszeile (-p statt --password-stdin)' 's#--password-stdin#-p $GHCR_TOKEN#' login
 mutant 'StrictHostKeyChecking=no' 's#StrictHostKeyChecking=yes#StrictHostKeyChecking=no#' login
 mutant 'Token in der Umgebung des ssh-Kindes (env -u entfernt)' 's#env -u GHCR_TOKEN ssh#ssh#' login
 mutant 'Benutzername nicht geprüft' '/GHCR_USER" =~/d' login
 mutant 'Ordnername nicht geprüft' '/GHCR_DC#/d' login
+# Mutant am Workflow selbst: GHCR_TOKEN wieder in envs des Deploy-Schritts (die statische Prüfung muss rot werden)
+sed -e 's#envs: EXPECTED_BASE,#envs: GHCR_TOKEN,EXPECTED_BASE,#' "$WF" > "$WORK/wf-mut.yml"
+if cmp -s "$WF" "$WORK/wf-mut.yml"; then
+  fail "Mutant GHCR_TOKEN in envs ändert den Workflow nicht"
+else
+  p0=$PASS; f0=$FAIL; static_suite "$WORK/wf-mut.yml" > /dev/null; rot=$((FAIL - f0)); PASS=$p0; FAIL=$f0
+  if [ "$rot" -gt 0 ]; then ok "Mutant GHCR_TOKEN wieder in envs: $rot Prüfungen rot"; else fail "Mutant GHCR_TOKEN in envs bleibt grün"; fi
+fi
 
 echo "== Ergebnis: $PASS ok, $FAIL fehlend"
 [ "$FAIL" -eq 0 ]

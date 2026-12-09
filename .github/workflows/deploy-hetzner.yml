@@ -1588,8 +1588,14 @@ jobs:
             while IFS= read -r lock_path; do
               [ -n "$lock_path" ] || continue
               rest=$(( ende - $(date +%s) ))
-              if [ "$rest" -le 0 ]; then break; fi
               LOCK="$lock_path/.deploy.lock"
+              if [ "$rest" -le 0 ]; then
+                # Frist verbraucht: die übrigen Pfade werden nur noch ohne Warten geprüft (flock -n), eine belegte Sperre macht den Schritt rot.
+                if [ -e "$LOCK" ] && ! flock -n "$LOCK" true; then
+                  echo "::error::Sperre $LOCK: Frist von $W s verbraucht und noch belegt (eigenes Skript oder anderer Halter); Zustand von App und nginx prüfen"; ROT=1
+                fi
+                continue
+              fi
               if [ -e "$LOCK" ]; then
                 flock -w "$rest" "$LOCK" true || { echo "::error::Sperre $LOCK nach $W s noch belegt (eigenes Skript oder anderer Halter); Zustand von App und nginx prüfen"; ROT=1; }
               fi

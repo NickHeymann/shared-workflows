@@ -432,7 +432,7 @@ run_full() { # fail label app-container vorhandener-vermerk  (FULL_EXTRA: Extra-
   : > "$WORK/fake.log"
   INPUT_DEPLOY_PATH="$SERVER/app" INPUT_APP_CONTAINER="$3" GITHUB_SHA_VALUE="$SHA_VALUE" INPUT_STATEFUL_SERVICES="redis" INPUT_PRE_DEPLOY_COMMANDS="" INPUT_POST_DEPLOY_COMMANDS="" INPUT_EXTRA_DEPLOY_PATHS="${FULL_EXTRA:+$SERVER/staging}" \
     "$EXTRACT" "$WF" full-deploy "Deploy to Hetzner" --key script | nolock | nodockerlock > "$WORK/full.sh"
-  PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" MARKER="$SERVER/app/.quick-deploy-basis" FAKE_FAIL="$1" FAKE_LABEL="$2" GHCR_TOKEN=x EXPECTED_BASE="${EXP_OVERRIDE-$4}" \
+  PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" MARKER="$SERVER/app/.quick-deploy-basis" FAKE_FAIL="$1" FAKE_LABEL="$2" EXPECTED_BASE="${EXP_OVERRIDE-$4}" \
     bash "$WORK/full.sh" > "$WORK/full.out" 2>&1
 }
 
@@ -485,7 +485,7 @@ conc_setup
 ( conc_env EXPECTED_BASE="$C1" OPCACHE_RESET_URL="https://x.invalid/reset" DEPLOY_TOKEN=t HAS_IMAGES=false bash -e "$WORK/c-apply.sh" > "$WORK/c-apply.out" 2>&1; echo $? > "$WORK/c-apply.rc" ) &
 PID_Q=$!
 sleep 0.4
-( conc_env GHCR_TOKEN=x bash "$WORK/c-full.sh" > "$WORK/c-full.out" 2>&1; echo $? > "$WORK/c-full.rc" ) &
+( conc_env bash "$WORK/c-full.sh" > "$WORK/c-full.out" 2>&1; echo $? > "$WORK/c-full.rc" ) &
 PID_F=$!
 wait "$PID_Q" "$PID_F"
 # Ereignisse duerfen sich nie ueberlappen: auf "X-start" folgt sofort "X-end"
@@ -510,7 +510,7 @@ if [ -n "${TEST_NOLOCK:-}" ]; then fail "Frist (ohne Sperre nicht prüfbar)"; el
 expect "Quick: ... nichts ausgerollt" "0" "$(grep -c '^docker cp' "$WORK/fake.log")"
 expect "Quick: ... Vermerk unverändert" "$C1" "$(marker "$SERVER/app")"
 shortwait < "$WORK/c-full.sh" > "$WORK/c-full-kurz.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/c-full-kurz.sh" > "$WORK/c-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/c-full-kurz.sh" > "$WORK/c-full.out" 2>&1; RC=$?
 [ "$RC" -ne 0 ] && grep -q 'Deploy-Sperre' "$WORK/c-full.out" && ok "Full: Sperre nicht erhalten -> laute Fehlermeldung, Exit $RC" || fail "Full: kein lauter Fehler bei gehaltener Sperre (Exit $RC)"
 expect "Full: ... nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
 fi
@@ -523,7 +523,7 @@ genfull() { # main extra pre -> $WORK/g-full.sh
 }
 conc_setup
 genfull "$SERVER/app" "" "sleep 6 &" "$WORK/g-full.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/g-full.sh" > "$WORK/g-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/g-full.sh" > "$WORK/g-full.out" 2>&1; RC=$?
 expect "Full mit Hintergrundprozess in pre/post-deploy-commands: Exit 0" "0" "$RC"
 ( exec 9>"$SERVER/app/.deploy.lock"; PATH="$BIN:$PATH" flock -w 4 9 ); RC=$?
 if [ -n "${TEST_NOLOCK:-}" ]; then :; else expect "Sperre ist nach dem Skriptende frei, obwohl ein Hintergrundprozess weiterläuft" "0" "$RC"; fi
@@ -532,16 +532,16 @@ if [ -n "${TEST_NOLOCK:-}" ]; then :; else expect "Sperre ist nach dem Skriptend
 # ein echter Fehler im Hook (false) bricht weiterhin ab; Sonderzeichen und mehrere Zeilen kommen unverändert an
 conc_setup
 genfull "$SERVER/app" "" '[ -f /nicht/vorhanden ] && echo nie' "$WORK/g-hook.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/g-hook.sh" > "$WORK/g-hook.out" 2>&1; RC=$?
+conc_env bash "$WORK/g-hook.sh" > "$WORK/g-hook.out" 2>&1; RC=$?
 expect "Hook endet mit falscher && Liste: Deploy läuft durch (Exit 0)" "0" "$RC"
 conc_setup
 genfull "$SERVER/app" "" 'echo "a b"; false' "$WORK/g-hook.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/g-hook.sh" > "$WORK/g-hook.out" 2>&1; RC=$?
+conc_env bash "$WORK/g-hook.sh" > "$WORK/g-hook.out" 2>&1; RC=$?
 expect "Hook mit echtem Fehler (false): Deploy bricht ab (Exit 1)" "1" "$RC"
 conc_setup
 genfull "$SERVER/app" "" "echo 'zeile eins'
 echo \"zeile \$((1+1))\"" "$WORK/g-hook.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/g-hook.sh" > "$WORK/g-hook.out" 2>&1; RC=$?
+conc_env bash "$WORK/g-hook.sh" > "$WORK/g-hook.out" 2>&1; RC=$?
 expect "Hook mehrzeilig mit Anführungszeichen: Exit 0" "0" "$RC"
 expect "Hook mehrzeilig: beide Zeilen ausgeführt (pre und post)" "4" "$(grep -c '^zeile' "$WORK/g-hook.out")"
 
@@ -552,7 +552,7 @@ PID_H=$!
 sleep 0.5
 genfull "$SERVER/app" "$SERVER/staging" "" "$WORK/g-full.sh"
 shortwait < "$WORK/g-full.sh" > "$WORK/g-full-kurz.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/g-full-kurz.sh" > "$WORK/g-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/g-full-kurz.sh" > "$WORK/g-full.out" 2>&1; RC=$?
 if [ -z "${TEST_NOLOCK:-}" ]; then
 [ "$RC" -ne 0 ] && grep -q 'staging/.deploy.lock' "$WORK/g-full.out" && ok "Extra-Pfad gesperrt gehalten -> Full scheitert laut mit dem Pfad in der Meldung" || fail "Extra-Pfad-Sperre wird nicht beachtet (Exit $RC)"
 expect "... nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
@@ -563,9 +563,9 @@ wait "$PID_H" 2>/dev/null
 conc_setup; mkdir -p "$SERVER/staging"
 genfull "$SERVER/app" "$SERVER/staging" "" "$WORK/g-full-1.sh"
 genfull "$SERVER/staging" "$SERVER/app" "" "$WORK/g-full-2.sh"
-( conc_env FAKE_RUN=1 GHCR_TOKEN=x bash "$WORK/g-full-1.sh" > "$WORK/g1.out" 2>&1; echo $? > "$WORK/g1.rc" ) &
+( conc_env FAKE_RUN=1 bash "$WORK/g-full-1.sh" > "$WORK/g1.out" 2>&1; echo $? > "$WORK/g1.rc" ) &
 P1=$!
-( conc_env FAKE_RUN=2 GHCR_TOKEN=x bash "$WORK/g-full-2.sh" > "$WORK/g2.out" 2>&1; echo $? > "$WORK/g2.rc" ) &
+( conc_env FAKE_RUN=2 bash "$WORK/g-full-2.sh" > "$WORK/g2.out" 2>&1; echo $? > "$WORK/g2.rc" ) &
 P2=$!
 wait "$P1" "$P2"
 expect "vertauschte Haupt-/Extra-Pfade: beide Läufe enden mit Exit 0 (keine Verklemmung)" "0 0" "$(cat "$WORK/g1.rc") $(cat "$WORK/g2.rc")"
@@ -653,13 +653,13 @@ dl_setup
 ( pruner 30 3; echo $? > "$WORK/p.rc" ) &
 PID_P=$!
 sleep 0.6
-conc_env GHCR_TOKEN=x bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
 wait "$PID_P"
 expect "Prune zuerst: Deploy wartet, bis der Prune fertig ist (Reihenfolge der Ereignisse)" "prune-start prune-end full-start" "$(grep -E 'prune-start|prune-end|full-start' "$WORK/events" | tr '\n' ' ' | sed 's/ $//')"
 expect "Prune zuerst: Deploy gelingt danach (Exit 0)" "0" "$RC"
 # 2) Deploy zieht gerade: ein Prune muss warten und wird nach Frist übersprungen
 dl_setup
-( FAKE_SLEEP=4 conc_env GHCR_TOKEN=x bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; echo $? > "$WORK/d.rc" ) &
+( FAKE_SLEEP=4 conc_env bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; echo $? > "$WORK/d.rc" ) &
 PID_D=$!
 sleep 1.2
 pruner 1 1; PRC=$?
@@ -675,7 +675,7 @@ dl_setup
 PID_S=$!
 sleep 0.5
 sed -E 's/docker_lock x 60/docker_lock x 1/' "$WORK/d-full.sh" > "$WORK/d-full-kurz.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/d-full-kurz.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/d-full-kurz.sh" > "$WORK/d-full.out" 2>&1; RC=$?
 if [ -n "${TEST_NODOCKERLOCK:-}" ]; then fail "Aufräumen unter fremder geteilter Sperre (ohne Sperre nicht prüfbar)"; else
 expect "Fremde geteilte Sperre: Deploy bleibt grün (Exit 0)" "0" "$RC"
 grep -q 'Aufräumen übersprungen' "$WORK/d-full.out" && ok "Fremde geteilte Sperre: laute Meldung, Aufräumen übersprungen" || fail "Fremde geteilte Sperre: keine Meldung"
@@ -684,7 +684,7 @@ fi
 kill "$PID_S" 2>/dev/null; wait "$PID_S" 2>/dev/null
 # 5) Ohne fremden Halter räumt der Deploy selbst auf (unter exklusiver Sperre)
 dl_setup
-conc_env GHCR_TOKEN=x bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
 expect "Aufräumen am Ende läuft, wenn die Sperre frei ist" "1" "$(grep -c '^docker image prune' "$WORK/fake.log")"
 expect "Deploy gibt die Sperre am Ende frei (Prune sofort möglich)" "0" "$(pruner 2 0; echo $?)"
 # 6) Prune hält die Sperre länger als die Frist des Deploys: Deploy bricht laut ab, nichts ausgerollt
@@ -693,7 +693,7 @@ sed -E 's/docker_lock s 300/docker_lock s 1/' "$WORK/d-full.sh" > "$WORK/d-full-
 ( pruner 30 4 ) &
 PID_P=$!
 sleep 0.6
-conc_env GHCR_TOKEN=x bash "$WORK/d-full-kurz.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/d-full-kurz.sh" > "$WORK/d-full.out" 2>&1; RC=$?
 wait "$PID_P"
 if [ -n "${TEST_NODOCKERLOCK:-}" ]; then fail "Deploy-Frist gegen langen Prune (ohne Sperre nicht prüfbar)"; else
 [ "$RC" -ne 0 ] && grep -q 'Docker-Sperre (geteilt) nicht erhalten' "$WORK/d-full.out" && ok "Langer Prune: Deploy bricht laut ab (Exit $RC)" || fail "Langer Prune: Deploy ohne lauten Abbruch (Exit $RC)"
@@ -701,7 +701,7 @@ expect "Langer Prune: nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'com
 fi
 # 7) Sperrdatei fehlt: der Deploy legt sie NICHT an, meldet es laut und läuft weiter
 dl_setup; rm -f "$DOCKER_LOCK_FILE"
-conc_env GHCR_TOKEN=x bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
 expect "Sperrdatei fehlt: Deploy läuft durch (Exit 0)" "0" "$RC"
 grep -q 'Docker-Sperrdatei .* fehlt' "$WORK/d-full.out" && ok "Sperrdatei fehlt: laute Warnung" || fail "Sperrdatei fehlt: keine Warnung"
 [ ! -e "$DOCKER_LOCK_FILE" ] && ok "Sperrdatei fehlt: Deploy hat sie nicht angelegt" || fail "Deploy hat die Sperrdatei angelegt"
@@ -711,19 +711,19 @@ grep -q 'Aufräumen übersprungen' "$WORK/d-full.out" && ok "Sperrdatei fehlt: A
 dl_setup; mkdir -p "$WORK/leak" "$WORK/mkbin"; rm -rf "$WORK/leak"/*
 # macOS-mktemp ignoriert TMPDIR: Attrappe, die "mktemp -d" in $TMPDIR anlegt
 printf '#!/bin/sh\nexec /usr/bin/mktemp -d "$TMPDIR/tmp.XXXXXX"\n' > "$WORK/mkbin/mktemp"; chmod +x "$WORK/mkbin/mktemp"
-PATH="$WORK/mkbin:$PATH" TMPDIR="$WORK/leak" FAKE_PULL_FAILS=1 FAKE_PULL_MSG="unauthorized: x" conc_env GHCR_TOKEN=x bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+PATH="$WORK/mkbin:$PATH" TMPDIR="$WORK/leak" FAKE_PULL_FAILS=1 FAKE_PULL_MSG="unauthorized: x" conc_env bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
 perl -e 'select(undef,undef,undef,2.5)'
 [ "$RC" -ne 0 ] && ok "Pull-Fehler nach der Sperre: Deploy rot (Exit $RC)" || fail "Pull-Fehler nach der Sperre: Deploy nicht rot"
 expect "Pull-Fehler nach der Sperre: kein Sperr-Verzeichnis übrig" "0" "$(ls -A "$WORK/leak" | wc -l | tr -d ' ')"
 # 8) Sperrdatei nur lesbar (root 644 am Server, hier 444): flock -s genügt, Deploy läuft
 dl_setup; chmod 444 "$DOCKER_LOCK_FILE"
-conc_env GHCR_TOKEN=x bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
 expect "Sperrdatei nur lesbar: geteilte Sperre genügt, Deploy gelingt (Exit 0)" "0" "$RC"
 chmod 644 "$DOCKER_LOCK_FILE"
 # 9) Sperrdatei nicht lesbar: lauter Abbruch vor dem Ausrollen (nicht prüfbar als root)
 if [ "$(id -u)" != 0 ]; then
   dl_setup; chmod 000 "$DOCKER_LOCK_FILE"
-  conc_env GHCR_TOKEN=x bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
+  conc_env bash "$WORK/d-full.sh" > "$WORK/d-full.out" 2>&1; RC=$?
   [ "$RC" -ne 0 ] && grep -q 'nicht lesbar' "$WORK/d-full.out" && ok "Sperrdatei nicht lesbar: lauter Abbruch (Exit $RC)" || fail "Sperrdatei nicht lesbar: kein Abbruch (Exit $RC)"
   expect "Sperrdatei nicht lesbar: nichts ausgerollt" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
   chmod 644 "$DOCKER_LOCK_FILE"
@@ -740,7 +740,7 @@ conc_setup; genfull_na "$SERVER/app" "" "" "$WORK/na-full.sh"
 PID_H=$!
 sleep 0.5
 shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
 if [ -z "${TEST_NOLOCK:-}" ]; then
 [ "$RC" -ne 0 ] && grep -q 'Deploy-Sperre' "$WORK/na-full.out" && ok "Full ohne app-container: Sperre gehalten -> laute Fehlermeldung, Exit $RC" || fail "Full ohne app-container: Sperre wird nicht beachtet (Exit $RC)"
 expect "Full ohne app-container: ... nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
@@ -748,7 +748,7 @@ fi
 wait "$PID_H" 2>/dev/null
 # b) Erfolg: Exit 0, kein Basis-Vermerk, Sperre danach frei
 conc_setup; rm -f "$SERVER/app/.quick-deploy-basis"; genfull_na "$SERVER/app" "" "" "$WORK/na-full.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1; RC=$?
 expect "Full ohne app-container: Exit 0" "0" "$RC"
 expect "Full ohne app-container: kein Basis-Vermerk angelegt" "-" "$(marker "$SERVER/app")"
 ( exec 9>"$SERVER/app/.deploy.lock"; PATH="$BIN:$PATH" flock -w 4 9 ); RC=$?
@@ -759,7 +759,7 @@ conc_setup; mkdir -p "$SERVER/staging"; genfull_na "$SERVER/app" "$SERVER/stagin
 PID_H=$!
 sleep 0.5
 shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
 if [ -z "${TEST_NOLOCK:-}" ]; then
 [ "$RC" -ne 0 ] && grep -q 'staging/.deploy.lock' "$WORK/na-full.out" && ok "Full ohne app-container: Extra-Pfad gehalten -> laute Fehlermeldung mit Pfad" || fail "Full ohne app-container: Extra-Pfad-Sperre unbeachtet (Exit $RC)"
 fi
@@ -767,7 +767,7 @@ wait "$PID_H" 2>/dev/null
 # d) Freigabe bei Abbruch: wird das Skript mitten im Deploy beendet (TERM, KILL), ist die Sperre binnen Sekunden frei
 for SIG in TERM KILL; do
   conc_setup; genfull_na "$SERVER/app" "" "sleep 3" "$WORK/na-full.sh"
-  conc_env GHCR_TOKEN=x bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1 &
+  conc_env bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1 &
   PID_S=$!
   sleep 1.2
   ( exec 9>"$SERVER/app/.deploy.lock"; PATH="$BIN:$PATH" flock -w 1 9 ); RC=$?
@@ -784,20 +784,20 @@ done
 for MAINP in "app/" "app//" "app/."; do
   conc_setup; genfull_na "$SERVER/$MAINP" "$SERVER/app" "" "$WORK/na-full.sh"
   shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
-  conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+  conc_env bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
   expect "Hauptpfad '$MAINP' plus gleicher Extra-Pfad: Exit 0 (keine Selbstblockade)" "0" "$RC"
   expect "Hauptpfad '$MAINP' plus gleicher Extra-Pfad: keine Sperrmeldung" "0" "$(grep -c 'Deploy-Sperre' "$WORK/na-full.out")"
 done
 # f) leerer deploy-path: ausdrücklich abgelehnt, nichts ausgerollt
 conc_setup; genfull_na "" "" "" "$WORK/na-full.sh"
-conc_env GHCR_TOKEN=x bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+conc_env bash "$WORK/na-full.sh" > "$WORK/na-full.out" 2>&1; RC=$?
 [ "$RC" -ne 0 ] && grep -q '::error::deploy-path ist leer' "$WORK/na-full.out" && ok "leerer deploy-path -> laute Ablehnung, Exit $RC" || fail "leerer deploy-path nicht abgelehnt (Exit $RC)"
 expect "leerer deploy-path: nichts ausgerollt (kein compose pull)" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
 # g) Sperrdatei nicht anlegbar (Rechte): eigene Meldung statt "anderer Deploy läuft noch" (als root nicht prüfbar)
 if [ "$(id -u)" != 0 ]; then
   conc_setup; mkdir -p "$SERVER/ro"; chmod 555 "$SERVER/ro"; genfull_na "$SERVER/ro" "" "" "$WORK/na-full.sh"
   shortwait < "$WORK/na-full.sh" > "$WORK/na-full-kurz.sh"
-  conc_env GHCR_TOKEN=x bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
+  conc_env bash "$WORK/na-full-kurz.sh" > "$WORK/na-full.out" 2>&1; RC=$?
   [ "$RC" -ne 0 ] && grep -q 'kann nicht angelegt werden' "$WORK/na-full.out" && ! grep -q 'anderer Deploy' "$WORK/na-full.out" && ok "Sperrdatei nicht anlegbar -> Meldung nennt die Rechte, nicht einen anderen Deploy" || fail "Sperrdatei nicht anlegbar: falsche Meldung (Exit $RC)"
   expect "Sperrdatei nicht anlegbar: nichts ausgerollt" "0" "$(grep -c 'compose pull' "$WORK/fake.log")"
   chmod 755 "$SERVER/ro"

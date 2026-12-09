@@ -93,10 +93,11 @@ setup() { # -> $SRV (deploy-path), $STG (Staging am Ziel), alte Dateien am Ziel,
 }
 run_full() { # extra-env... (Namen=Wert) -> Exit-Code des Deploy-Skripts; Ausgabe in $WORK/full.out
   INPUT_DEPLOY_PATH="$SRV" INPUT_APP_CONTAINER="${APP_CONTAINER-app}" INPUT_STATEFUL_SERVICES="" GITHUB_SHA_VALUE="" \
+    INPUT_PRE_DEPLOY_COMMANDS="${PRE_HOOK-}" INPUT_POST_DEPLOY_COMMANDS="${POST_HOOK-}" \
     INPUT_NGINX_CONFIG_CONTAINER="${NGINX_CONTAINER-nickheymann-nginx}" INPUT_NGINX_CONFIG_FILE="${NGINX_FILE-nginx.conf}" \
     NEEDS_CONFIG_HASHES="docker-compose.yml=$HC,nginx.conf=$HN" CFG_STAGE_VALUE="$STG" \
     "$EXTRACT" "$WF" full-deploy "Deploy to Hetzner" --key script > "$WORK/full.sh"
-  env "$@" PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" GHCR_TOKEN=x EXPECTED_BASE="" bash "$WORK/full.sh" > "$WORK/full.out" 2>&1
+  env "$@" PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" EXPECTED_BASE="" bash "$WORK/full.sh" > "$WORK/full.out" 2>&1
 }
 content() { cat "$SRV/docker-compose.yml" "$SRV/nginx.conf" | tr '\n' '|'; }
 mode_of() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
@@ -166,7 +167,7 @@ mkdir -p "$STG/conf"; printf 'nginx neu\n' > "$STG/conf/nginx.conf"
 HN=$(hash_of "$STG/conf/nginx.conf")
 INPUT_DEPLOY_PATH="$SRV" INPUT_APP_CONTAINER=app INPUT_STATEFUL_SERVICES="" INPUT_NGINX_CONFIG_CONTAINER="" INPUT_NGINX_CONFIG_FILE="" \
   NEEDS_CONFIG_HASHES="conf/nginx.conf=$HN" CFG_STAGE_VALUE="$STG" "$EXTRACT" "$WF" full-deploy "Deploy to Hetzner" --key script > "$WORK/full.sh"
-env PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" GHCR_TOKEN=x EXPECTED_BASE="" bash "$WORK/full.sh" > "$WORK/full.out" 2>&1; RC=$?
+env PATH="$BIN:$PATH" FAKE_LOG="$WORK/fake.log" EXPECTED_BASE="" bash "$WORK/full.sh" > "$WORK/full.out" 2>&1; RC=$?
 [ "$RC" -ne 0 ] && ok "Lauf rot" || fail "Lauf nicht rot"
 expect "Datei außerhalb unverändert" "fremd" "$(cat "$WORK/draussen/nginx.conf")"
 expect "keine Sicherung außerhalb" "0" "$(find "$WORK/draussen" -name '*.bak-*' | wc -l | tr -d ' ')"
@@ -189,6 +190,15 @@ expect "Exit 0" "0" "$RC"
 [ -s "$WORK/fake.log.dc" ] && ok "Docker wurde aufgerufen" || fail "kein Docker-Aufruf protokolliert"
 expect "alle Docker-Aufrufe mit DOCKER_CONFIG=Ordner dieses Laufs" "0" "$(grep -vc "^DC=$GHCR_DC_TEST :: " "$WORK/fake.log.dc")"
 expect "kein docker login im Deploy-Skript" "0" "$(grep -c '^docker login' "$WORK/fake.log")"
+
+echo "== GHCR-Anmeldeordner: docker in pre- und post-Hooks (eval, mit \$ und Anführungszeichen) nutzt denselben Ordner"
+setup; : > "$WORK/fake.log.dc"
+PRE_HOOK='docker run --rm hookimg sh -c '\''echo "pre $HOME"'\''' POST_HOOK='X=1; docker compose exec -T app sh -c "echo post $X"' \
+  run_full FAKE_NGINX_HASH="$HN" FAKE_LABEL=1111111111111111111111111111111111111111; RC=$?
+expect "Hooks: Exit 0" "0" "$RC"
+expect "pre-Hook: docker run mit DOCKER_CONFIG des Laufs" "1" "$(grep -c "^DC=$GHCR_DC_TEST :: run --rm hookimg" "$WORK/fake.log.dc")"
+expect "post-Hook: docker compose exec mit DOCKER_CONFIG des Laufs" "1" "$(grep -c "^DC=$GHCR_DC_TEST :: compose exec -T app" "$WORK/fake.log.dc")"
+expect "Hooks: alle Docker-Aufrufe mit dem Ordner dieses Laufs" "0" "$(grep -vc "^DC=$GHCR_DC_TEST :: " "$WORK/fake.log.dc")"
 
 echo "== GHCR-Anmeldeordner fehlt, ist Symlink oder leer: Abbruch vor jeder Änderung, kein Docker-Aufruf"
 for fall in fehlt symlink leer config-symlink; do
