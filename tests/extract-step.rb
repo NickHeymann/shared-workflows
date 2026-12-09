@@ -6,6 +6,9 @@
 # Ersetzt ${{ inputs.<name> }} und ${{ github.sha }} durch Werte aus der Umgebung
 # (INPUT_<NAME> mit Bindestrich als Unterstrich, GITHUB_SHA_VALUE), damit der Block
 # lokal ausführbar ist. Alle anderen Ausdrücke bleiben unverändert.
+# GHCR-Anmeldeordner: ${{ env.GHCR_DC }} wird zu GHCR_DC_VALUE (Standard: <GHCR_BASIS_TEST>/test-1-abcdef012345-a1). Ist
+# GHCR_BASIS_TEST gesetzt, wird die einzige Zeile `GHCR_BASIS=/run/ghcr-deploy` in jedem Skript auf diesen Pfad umgebogen
+# (Tests schreiben nie nach /run); das Produktivskript selbst hat keinen Umgebungsschalter.
 require 'yaml'
 
 wf, job, wanted, *rest = ARGV
@@ -21,11 +24,20 @@ def resolve(text)
   text = text.gsub(/\$\{\{\s*env\.STAGING_DIR\s*\}\}/) { ENV.fetch('STAGING_DIR_VALUE', '/tmp/quick-deploy-RUN-1') }
   # server-config-files: Hashliste aus detect-changes (NEEDS_CONFIG_HASHES) und Staging am Ziel (CFG_STAGE_VALUE)
   text = text.gsub(/\$\{\{\s*needs\.detect-changes\.outputs\.config-hashes\s*\}\}/) { ENV.fetch('NEEDS_CONFIG_HASHES', '') }
-  text.gsub(/\$\{\{\s*env\.CFG_STAGE\s*\}\}/) { ENV.fetch('CFG_STAGE_VALUE', '/tmp/cfg-stage-RUN-1') }
+  text = text.gsub(/\$\{\{\s*env\.CFG_STAGE\s*\}\}/) { ENV.fetch('CFG_STAGE_VALUE', '/tmp/cfg-stage-RUN-1') }
+  text.gsub(/\$\{\{\s*env\.GHCR_DC\s*\}\}/) do
+    ENV.fetch('GHCR_DC_VALUE') { "#{ENV.fetch('GHCR_BASIS_TEST', '/run/ghcr-deploy')}/test-1-abcdef012345-a1" }
+  end
+end
+
+def umbiegen(text)
+  basis = ENV['GHCR_BASIS_TEST']
+  return text if basis.nil? || basis.empty?
+  text.gsub(/^(\s*)GHCR_BASIS=\/run\/ghcr-deploy$/) { "#{Regexp.last_match(1)}GHCR_BASIS=#{basis}" }
 end
 
 text = key == 'script' ? step.fetch('with').fetch('script') : step.fetch('run')
-text = resolve(text)
+text = umbiegen(resolve(text))
 
 # ssh-Schritte mit envs: stellt die Umgebungsvariablen voran, wie appleboy/ssh-action (drone-ssh) sie
 # überträgt: `export NAME='Wert'` mit Einfachklammern, ' als '\''. Der Wert ist der aufgelöste Ausdruck
