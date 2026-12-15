@@ -1439,7 +1439,7 @@ jobs:
               done
             }
             config_validate() {
-              local e p h src t
+              local e p h src t nginx_test_file
               for e in "${CONFIG_ENTRIES[@]}"; do
                 p="${e%%=*}"; h="${e#*=}"; src="$CFG_STAGE/$p"
                 if ! config_path_safe "$p"; then return 1; fi
@@ -1459,16 +1459,20 @@ jobs:
                     echo "::error::nginx-Container $NGINX_CONFIG_CONTAINER läuft nicht, $p kann nicht mit nginx -t geprüft werden. Nichts verändert."
                     return 1
                   fi
-                  if ! docker cp "$src" "$NGINX_CONFIG_CONTAINER:/tmp/nginx-deploy-test.conf"; then
-                    echo "::error::$p konnte nicht in den nginx-Container kopiert werden. Nichts verändert."
+                  # Die Testdatei liegt unter /etc/nginx: nginx löst relative include-Pfade (zum Beispiel
+                  # "include fastcgi_params;") gegen das Verzeichnis der mit -c übergebenen Datei auf.
+                  # Unter /tmp fände er sie nicht, obwohl dieselbe Datei als /etc/nginx/nginx.conf läuft.
+                  nginx_test_file="/etc/nginx/.deploy-test-${h:0:12}-${RANDOM}${RANDOM}.conf"
+                  if ! docker cp "$src" "$NGINX_CONFIG_CONTAINER:$nginx_test_file"; then
+                    echo "::error::$p konnte nicht nach /etc/nginx im nginx-Container kopiert werden (zum Beispiel Container read-only oder Verzeichnis nicht beschreibbar), nginx -t nicht möglich. Nichts verändert."
                     return 1
                   fi
-                  if ! docker exec "$NGINX_CONFIG_CONTAINER" nginx -t -c /tmp/nginx-deploy-test.conf; then
-                    docker exec "$NGINX_CONFIG_CONTAINER" rm -f /tmp/nginx-deploy-test.conf || echo "::warning::Testdatei im nginx-Container nicht entfernt"
+                  if ! docker exec "$NGINX_CONFIG_CONTAINER" nginx -t -c "$nginx_test_file"; then
+                    docker exec "$NGINX_CONFIG_CONTAINER" rm -f "$nginx_test_file" || echo "::warning::Testdatei $nginx_test_file im nginx-Container nicht entfernt"
                     echo "::error::nginx -t lehnt $p ab. Nichts verändert."
                     return 1
                   fi
-                  docker exec "$NGINX_CONFIG_CONTAINER" rm -f /tmp/nginx-deploy-test.conf || echo "::warning::Testdatei im nginx-Container nicht entfernt"
+                  docker exec "$NGINX_CONFIG_CONTAINER" rm -f "$nginx_test_file" || echo "::warning::Testdatei $nginx_test_file im nginx-Container nicht entfernt"
                 fi
               done
             }
