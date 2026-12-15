@@ -58,6 +58,7 @@ if [ "$1" = "inspect" ]; then
   case "$*" in *State.Running*) [ "${FAKE_NGINX_DOWN:-}" = "1" ] && echo false || echo true ;; *) printf '%s\n' "${FAKE_LABEL-}" ;; esac
   exit 0
 fi
+if [ "$1" = "cp" ] && [ "${FAKE_CP_FAIL:-}" = "1" ]; then echo "simuliert: read-only" >&2; exit 1; fi
 if [ "$1" = "exec" ]; then
   case "$*" in
     *"nginx -t"*) [ "${FAKE_NGINX_T_FAIL:-}" = "1" ] && { echo "nginx: [emerg] simuliert" >&2; exit 1; }; exit 0 ;;
@@ -101,14 +102,16 @@ expect "Modus der bisherigen Datei erhalten" "600" "$(mode_of "$SRV/docker-compo
 expect "Sicherung der alten Compose-Datei mit Zeitstempel" "compose alt" "$(cat "$SRV"/docker-compose.yml.bak-*-deploy)"
 expect "compose up lief nach dem Einspielen" "1" "$(grep -c '^docker compose up' "$WORK/fake.log" | head -1 | awk '{print ($1>0)}')"
 grep -q 'alle Dateien am Ziel entsprechen dem Commit' "$WORK/full.out" && ok "Verifikation meldet Übereinstimmung" || fail "keine Verifikationsmeldung"
-grep -q 'nginx -t -c /tmp/nginx-deploy-test.conf' "$WORK/fake.log" && ok "nginx -t vor dem Einspielen" || fail "kein nginx -t vor dem Einspielen"
+grep -Eq 'nginx -t -c /etc/nginx/\.deploy-test-[0-9a-f]{12}-[0-9]+\.conf' "$WORK/fake.log" && ok "nginx -t vor dem Einspielen, Testdatei unter /etc/nginx" || fail "kein nginx -t mit Testdatei unter /etc/nginx"
+grep -q '/tmp/nginx-deploy-test' "$WORK/fake.log" && fail "Testdatei liegt noch unter /tmp (relative includes würden scheitern)" || ok "keine Testdatei unter /tmp"
+expect "Testdatei im Container nach Erfolg entfernt" "1" "$(grep -Ec '^docker exec nickheymann-nginx rm -f /etc/nginx/\.deploy-test-' "$WORK/fake.log")"
 
 echo "== Unveränderte Dateien: keine Sicherung, kein nginx -t"
 setup; cp "$STG/docker-compose.yml" "$SRV/docker-compose.yml"; cp "$STG/nginx.conf" "$SRV/nginx.conf"
 run_full FAKE_NGINX_HASH="$HN" FAKE_LABEL=1111111111111111111111111111111111111111; RC=$?
 expect "Exit 0" "0" "$RC"
 expect "keine Sicherung angelegt" "0" "$(find "$SRV" -name '*.bak-*' | wc -l | tr -d ' ')"
-grep -q 'nginx-deploy-test.conf' "$WORK/fake.log" && fail "nginx -t trotz unveränderter Datei" || ok "kein nginx -t bei unveränderter Datei"
+grep -q '\.deploy-test-' "$WORK/fake.log" && fail "nginx -t trotz unveränderter Datei" || ok "kein nginx -t bei unveränderter Datei"
 
 echo "== nginx -t schlägt fehl: nichts verändert, kein compose pull"
 setup
@@ -116,6 +119,16 @@ run_full FAKE_NGINX_T_FAIL=1; RC=$?
 [ "$RC" -ne 0 ] && ok "Lauf rot" || fail "Lauf nicht rot"
 expect "Dateien unverändert" "compose alt|nginx alt|" "$(content)"
 expect "kein compose pull" "0" "$(grep -c '^docker compose pull' "$WORK/fake.log")"
+expect "Testdatei im Container nach Fehler entfernt" "1" "$(grep -Ec '^docker exec nickheymann-nginx rm -f /etc/nginx/\.deploy-test-' "$WORK/fake.log")"
+
+echo "== docker cp nach /etc/nginx scheitert (zum Beispiel read-only): nichts verändert"
+setup
+run_full FAKE_CP_FAIL=1; RC=$?
+[ "$RC" -ne 0 ] && ok "Lauf rot" || fail "Lauf nicht rot"
+expect "Dateien unverändert" "compose alt|nginx alt|" "$(content)"
+expect "kein compose pull" "0" "$(grep -c '^docker compose pull' "$WORK/fake.log")"
+grep -q 'konnte nicht nach /etc/nginx im nginx-Container kopiert werden' "$WORK/full.out" && ok "klare Fehlermeldung" || fail "keine Fehlermeldung zu docker cp"
+expect "kein nginx -t ohne Testdatei" "0" "$(grep -c 'nginx -t -c' "$WORK/fake.log")"
 
 echo "== nginx-Container läuft nicht: nichts verändert"
 setup
