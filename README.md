@@ -242,6 +242,17 @@ laufen per `eval` im selben Skript. Neue Werte also immer so übergeben, nie als
 Test: `tests/test-expression-length.sh` (rot ab 21000, Warnung ab 18000; Rotprobe mit der Fassung
 von v1.8.1 muss rot werden).
 
+## Optionale Eingabe `environment`
+
+Neue optionale Eingabe `environment` (Typ string, Standard `''`) in `deploy-hetzner.yml`. Sie setzt
+`environment: ${{ inputs.environment }}` an den Jobs `detect-changes`, `quick-deploy` und `full-deploy`. Mit dem Namen eines GitHub-Environments
+des aufrufenden Repos bekommen diese Jobs dessen Environment-Secrets und Schutzregeln.
+
+- Ein Aufrufer ohne die Eingabe bleibt unverändert: der Standard ist leer, das Verhalten soll wie vorher sein
+  (Nachweis für den leeren Wert: Probe P4, vor dem Release).
+- Das Environment gilt nur an den Jobs im wiederverwendeten Workflow, nicht am aufrufenden Job.
+- Die GitHub-Dokumentation beschreibt den leeren Wert bei `jobs.<job_id>.environment` nicht ausdrücklich.
+
 ## Tooling (on the Mac, ~/.claude/scripts/ci/)
 
 | Script | Purpose |

@@ -84,6 +84,11 @@ on:
         required: false
         type: string
         default: ''
+      environment:
+        description: 'Name eines GitHub-Environments für die Jobs dieses Workflows (z. B. für Environment-Secrets). Leer (Standard): kein Environment, Verhalten wie bisher.'
+        required: false
+        type: string
+        default: ''
 
 env:
   REGISTRY: ghcr.io
@@ -92,6 +97,7 @@ jobs:
   # ── Detect whether a quick deploy is possible ────────────────────────────────
   detect-changes:
     runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
     outputs:
       quick: ${{ steps.check.outputs.quick }}
       base: ${{ steps.check.outputs.base }}
@@ -394,6 +400,7 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.quick == 'true'
     runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
     env:
       # Staging-Verzeichnis am Server je Aufruf (Lauf-ID und Zufallsanteil aus detect-changes)
       # UND je Versuch dieses Jobs: bei "Re-run failed jobs" bleibt der Output von detect-changes
@@ -782,6 +789,7 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.quick == 'false'
     runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
     env:
       # Staging-Verzeichnis der Server-Konfigurationsdateien am Ziel (je Lauf und Versuch)
       CFG_STAGE: /tmp/${{ needs.detect-changes.outputs.stage }}-cfg-a${{ github.run_attempt }}
