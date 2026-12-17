@@ -242,6 +242,35 @@ laufen per `eval` im selben Skript. Neue Werte also immer so übergeben, nie als
 Test: `tests/test-expression-length.sh` (rot ab 21000, Warnung ab 18000; Rotprobe mit der Fassung
 von v1.8.1 muss rot werden).
 
+## Optionale Eingabe `environment`
+
+Neue optionale Eingabe `environment` (Typ string, Standard `''`) in `deploy-hetzner.yml`. Sie setzt
+`environment: ${{ inputs.environment }}` an den Jobs `detect-changes`, `quick-deploy` und `full-deploy`. Mit dem Namen eines GitHub-Environments
+des aufrufenden Repos bekommen diese Jobs dessen Environment-Secrets und Schutzregeln.
+
+- Der Name allein genügt nicht: Der Aufrufer muss `secrets: inherit` setzen. Die Vorlage deklariert keine
+  Secrets unter `on.workflow_call.secrets`, eine ausdrückliche Übergabe von `SSH_PRIVATE_KEY` lehnt GitHub deshalb ab.
+  Ohne Weitergabe bleibt der Wert leer. Ein Environment-Secret hat Vorrang vor dem gleichnamigen Repo-Secret.
+- Ein Aufrufer ohne die Eingabe bleibt unverändert: der Standard ist leer. Probe P4 (kathrin-coaching-tall, Lauf
+  50135566594, 17.12.2026): leerer und fehlender Wert banden in einem Probe-Job gleicher Form kein Environment und
+  erzeugten kein Deployment. Geprüft wurde der Probe-Job, nicht die Jobs dieser Vorlage selbst.
+- Das Environment gilt nur an den Jobs im wiederverwendeten Workflow, nicht am aufrufenden Job.
+- Die GitHub-Dokumentation beschreibt den leeren Wert bei `jobs.<job_id>.environment` nicht ausdrücklich.
+- Achtung: Ein falsch geschriebener Name legt im aufrufenden Repo still ein ungeschütztes Environment an.
+  Das Environment vorher anlegen.
+
+Aufrufbeispiel:
+
+```yaml
+jobs:
+  deploy:
+    uses: NickHeymann/shared-workflows/.github/workflows/deploy-hetzner.yml@<tag>
+    with:
+      environment: <name>
+      # weitere Eingaben wie bisher
+    secrets: inherit
+```
+
 ## Tooling (on the Mac, ~/.claude/scripts/ci/)
 
 | Script | Purpose |
