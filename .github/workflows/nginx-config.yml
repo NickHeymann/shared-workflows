@@ -55,6 +55,11 @@ on:
         required: false
         type: string
         default: 'self-hosted'
+      environment:
+        description: 'Name eines GitHub-Environments für die Jobs dieses Workflows (z. B. für Environment-Secrets). Leer (Standard): kein Environment, Verhalten wie bisher.'
+        required: false
+        type: string
+        default: ''
 
 concurrency:
   group: nginx-config-${{ inputs.nginx-server-path }}
@@ -63,6 +68,7 @@ concurrency:
 jobs:
   nginx-config:
     runs-on: ${{ inputs.runner }}
+    environment: ${{ inputs.environment }}
     permissions:
       contents: read
     steps:
