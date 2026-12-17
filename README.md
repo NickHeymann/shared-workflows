@@ -265,6 +265,17 @@ vorher das Verzeichnis neu anlegte (Testjob mit manuellem Checkout); mit dem Umz
 wurde es sichtbar. Scheitert das Leeren, wird der Lauf rot (nach dem Einspielen, laut). Ein bereits verseuchter Runner heilt sich nicht selbst, weil `nginx-config` am Deploy hängt: einmal das Verzeichnis leeren (im Repo ein Job vor dem Deploy). Beleg und Test: `tests/test-sparse-checkout-rest.sh`. Repos mit `nginx-config` auf einem älteren Tag
 bekommen den Fehler erst, wenn ihre Tests nicht mehr auf dem Hetzner-Runner laufen: vorher auf v2.2.1 heben.
 
+## Optionale Eingabe `environment`
+
+Neue optionale Eingabe `environment` (Typ string, Standard `''`) in `nginx-config.yml`. Sie setzt
+`environment: ${{ inputs.environment }}` an dem Job `nginx-config`. Mit dem Namen eines GitHub-Environments
+des aufrufenden Repos bekommen diese Jobs dessen Environment-Secrets und Schutzregeln.
+
+- Ein Aufrufer ohne die Eingabe bleibt unverändert: der Standard ist leer, das Verhalten soll wie vorher sein
+  (Nachweis für den leeren Wert: Probe P4, vor dem Release).
+- Das Environment gilt nur an den Jobs im wiederverwendeten Workflow, nicht am aufrufenden Job.
+- Die GitHub-Dokumentation beschreibt den leeren Wert bei `jobs.<job_id>.environment` nicht ausdrücklich.
+
 ## Tooling (on the Mac, ~/.claude/scripts/ci/)
 
 | Script | Purpose |
